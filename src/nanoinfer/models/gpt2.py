@@ -146,9 +146,9 @@ class Block(nn.Module):
         self.ln_2 = LayerNorm(cfg.emb_dim, cfg.ln_eps)
         self.mlp = MLP(cfg.emb_dim)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))  # communicate
-        x = x + self.mlp(self.ln_2(x))  # compute
+    def forward(self, x, cache=None, layer_idx=None):
+        x = x + self.attn(self.ln_1(x), cache=cache, layer_idx=layer_idx)  # communicate
+        x = x + self.mlp(self.ln_2(x))  # compute (per token no cache needed)
         return x
 
 
@@ -165,16 +165,20 @@ class GPT2Model(nn.Module):
         self.lm_head = nn.Linear(cfg.emb_dim, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.wte.weight  # weight tying
 
-    def forward(self, idx):
+    def forward(self, idx, cache=None):
+        """idx: (B, T) token ids. with cache, idx holds only the NEW tokens."""
         _, T = idx.shape
-        if T > self.cfg.context_length:
+        # Read ONCE, before any layer runs: layer 0's update would change it.
+        start_pos = cache.length if cache is not None else 0
+        if start_pos + T > self.cfg.context_length:
             raise ValueError(
-                f"sequence length {T} exceeds context length {self.cfg.context_length}"
+                f"sequence length {start_pos + T} exceeds context length {self.cfg.context_length}"
             )
-        pos = torch.arange(T, device=idx.device)
+        # New tokens sit after the cached ones: prefill 0..T-1, decode [start_pos]
+        pos = torch.arange(start_pos, start_pos + T, device=idx.device)
         x = self.wte(idx) + self.wpe(pos)
-        for block in self.h:
-            x = block(x)
+        for i, block in enumerate(self.h):  # i = this block's slot in the cache
+            x = block(x, cache=cache, layer_idx=i)
         x = self.ln_f(x)
         return self.lm_head(x)
 
