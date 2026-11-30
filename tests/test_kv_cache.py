@@ -1,7 +1,7 @@
 import torch
 
 from nanoinfer.kv_cache import KVCache
-from nanoinfer.models.gpt2 import CausalSelfAttention, GPT2Config
+from nanoinfer.models.gpt2 import CausalSelfAttention, GPT2Config, GPT2Model
 
 
 def test_empty_cache_has_length_zero():
@@ -40,3 +40,27 @@ def test_attention_with_cache_matches_full_pass():
     # Same answers, just computed in two steps (assert_close: tiny float gaps are ok).
     torch.testing.assert_close(first, full[:, :5])
     torch.testing.assert_close(last, full[:, 5:])
+
+
+def test_model_with_cache_matches_full_pass():
+    """Prefill 6 tokens + decode 2 (one at a time) == all 8 tokens in one pass."""
+    torch.manual_seed(0)
+    cfg = GPT2Config(n_layers=2)  # small and fast; random weights are fine here
+    model = GPT2Model(cfg).eval()
+    idx = torch.randint(0, cfg.vocab_size, (1, 8))  # 8 random token ids
+
+    with torch.no_grad():
+        full = model(idx)  # reference: (1, 8, vocab), no cache
+
+        cache = KVCache(cfg.n_layers)
+        prefill = model(idx[:, :6], cache=cache)  # tokens 0-5, positions 0-5
+        step1 = model(idx[:, 6:7], cache=cache)  # token 6, position 6
+        step2 = model(idx[:, 7:8], cache=cache)  # token 7, position 7
+
+    # Two decode steps check that positions keep moving forward.
+    # Looser tolerance: different matmul shapes round differently (~1e-4).
+    tol = {"atol": 1e-4, "rtol": 1e-4}
+    torch.testing.assert_close(prefill, full[:, :6], **tol)
+    torch.testing.assert_close(step1, full[:, 6:7], **tol)
+    torch.testing.assert_close(step2, full[:, 7:8], **tol)
+    assert cache.length == 8
