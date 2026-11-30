@@ -75,7 +75,12 @@ class MLP(nn.Module):
 
 
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal Self-attention"""
+    """Multi-head causal Self-attention, with a optional KV cache
+
+    Without cache : x holds the whole sequence, same as before.
+    with cache : x holds oly the NEW tokens (prompts in prefill, 1 token in
+                decode), old tokens k and v come from the cache.
+    """
 
     def __init__(self, cfg):
         super().__init__()
@@ -94,7 +99,7 @@ class CausalSelfAttention(nn.Module):
             "mask", mask, persistent=False
         )  # True = Future position, hide it
 
-    def forward(self, x):  # (B, T, 768)
+    def forward(self, x, cache=None, layer_idx=None):  # (B, T, 768), T
         B, T, C = x.shape
 
         q, k, v = self.c_attn(x).split(self.emb_dim, dim=-1)  # each (B, T, 768)
@@ -105,17 +110,32 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
 
-        scores = q @ k.transpose(-2, -1) / math.sqrt(self.head_dim)  # (B, 12, T, T)
-        scores = scores.masked_fill(
-            self.mask[:T, :T], float("-inf")
-        )  # hide the future tokens with -inf
-        weights = torch.softmax(scores, dim=-1)
+        if cache is not None:
+            # save the ew tokens k, v and get bet old + new for this layer.
+            # q is NOT cached: only the new tokens ask questions.
+            k, v = cache.update(layer_idx, k, v)  # each (B, 12, T_total, 64)
 
-        out = weights @ v  # (B, 12, T, 64)
+        T_total = k.shape[2]  # every toke we can look at (old + new)
+        start_pos = T_total - T  # seat of the first new toke = tokens already cached
+
+        # rows = new tokens(looking), cols = all tokens(being looked at)
+        scores = (
+            q @ k.transpose(-2, -1) / math.sqrt(self.head_dim)
+        )  # (B, 12, T, T_total)
+
+        # Take the mask rows for the new tokens' seats, and columns for every seat so far.
+        #   prefill (start_pos=0,  T=14): mask[0:14, :14]  -> the usual triangle
+        #   decode  (start_pos=14, T=1):  mask[14:15, :15] -> all False, nothing hidden
+        scores = scores.masked_fill(
+            self.mask[start_pos:T_total, :T_total], float("-inf")
+        )  # hide the future tokens with -inf
+        weights = torch.softmax(scores, dim=-1)  # each row sums to 1 over T_total keys
+
+        out = weights @ v  # (B, 12, T, T_total) @ (B,12, T_total, 64) -> (B, 12, T, 64)
         out = (
             out.transpose(1, 2).contiguous().view(B, T, C)
         )  # merge heads : (B, T, 768)
-        return self.c_proj(out)  # (B, T, 768)
+        return self.c_proj(out)  # (B, T, 768), same shape as before the cache
 
 
 class Block(nn.Module):
