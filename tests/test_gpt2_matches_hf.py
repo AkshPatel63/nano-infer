@@ -29,6 +29,7 @@ PROMPTS = {
 
 # --- Shared models: each is loaded once, and only if a test needs it ---
 
+
 @pytest.fixture(scope="module")
 def tok():
     return GPT2Tokenizer()
@@ -48,12 +49,19 @@ def nano_gpt2():
 
 # --- Fast test (runs in CI) ---
 
+
 def test_tiny_random_model_matches_hf():
     """A tiny GPT-2 with random weights: checks our loader and math, fast."""
     torch.manual_seed(0)
     hf_cfg = HFConfig(
-        vocab_size=100, n_positions=32, n_embd=32, n_layer=2, n_head=4,
-        resid_pdrop=0.0, embd_pdrop=0.0, attn_pdrop=0.0,
+        vocab_size=100,
+        n_positions=32,
+        n_embd=32,
+        n_layer=2,
+        n_head=4,
+        resid_pdrop=0.0,
+        embd_pdrop=0.0,
+        attn_pdrop=0.0,
         attn_implementation="eager",
     )
     hf = GPT2LMHeadModel(hf_cfg).eval()
@@ -68,6 +76,7 @@ def test_tiny_random_model_matches_hf():
 
 
 # --- Slow tests (real GPT-2) ---
+
 
 def first_difference(a, b):
     """Index of the first position where two token lists differ."""
@@ -109,7 +118,7 @@ def test_greedy_generation_matches_hf(prompt, tok, hf_gpt2, nano_gpt2):
     actual = generate(nano_gpt2, idx, max_new_tokens=50, eos_id=tok.eot_id)
 
     n_prompt = idx.shape[1]
-    nano_new = actual[0, n_prompt:].tolist()       # only the generated tokens
+    nano_new = actual[0, n_prompt:].tolist()  # only the generated tokens
     hf_new = expected[0, n_prompt:].tolist()
     same = nano_new == hf_new
 

@@ -15,10 +15,31 @@ def test_defaults():
 
 
 def test_short_options():
-    args = parse_args(["hi", "-n", "10", "-t", "0.8", "-k", "40", "--top-p", "0.9", "-s", "1", "-d", "cpu"])
-    assert (args.max_new_tokens, args.temperature, args.top_k, args.top_p, args.seed, args.device) == (
-        10, 0.8, 40, 0.9, 1, "cpu"
+    args = parse_args(
+        [
+            "hi",
+            "-n",
+            "10",
+            "-t",
+            "0.8",
+            "-k",
+            "40",
+            "--top-p",
+            "0.9",
+            "-s",
+            "1",
+            "-d",
+            "cpu",
+        ]
     )
+    assert (
+        args.max_new_tokens,
+        args.temperature,
+        args.top_k,
+        args.top_p,
+        args.seed,
+        args.device,
+    ) == (10, 0.8, 40, 0.9, 1, "cpu")
 
 
 def test_top_p_without_temperature_is_rejected():
