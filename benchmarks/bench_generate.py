@@ -105,19 +105,25 @@ def main():
     )
 
     results = {}
-    results["nano-infer naive"] = bench(
-        "nano-infer naive",
-        lambda k: generate(model, idx, k, eos_id=None),
-        device,
-        n,
-        w,
-        r,
-    )
+    for use_cache in (False, True):
+        label = "nano-infer cached" if use_cache else "nano-infer naive"
+        results[label] = bench(
+            label,
+            lambda k, use_cache=use_cache: generate(
+                model, idx, k, eos_id=None, use_cache=use_cache
+            ),
+            device,
+            n,
+            w,
+            r,
+        )
     for use_cache in (False, True):
         label = f"HF use_cache={use_cache}"
         results[label] = bench(
             label,
-            lambda k, use_cache=use_cache: hf_generate(hf, idx, k, use_cache, tok.eot_id),
+            lambda k, use_cache=use_cache: hf_generate(
+                hf, idx, k, use_cache, tok.eot_id
+            ),
             device,
             n,
             w,
