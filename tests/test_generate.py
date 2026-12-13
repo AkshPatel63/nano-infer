@@ -52,3 +52,27 @@ def test_sampling_with_seed_is_reproducible(tiny_model):
         tiny_model, idx, max_new_tokens=10, temperature=1.0, top_p=0.9, seed=42
     )
     assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "prompt_len, new_tokens",
+    [
+        (3, 10),  # short: prefill + decode
+        (3, 40),  # grows past the context (32): hits the re-prefill path
+        (40, 3),  # prompt longer than the context: cropped prefill
+    ],
+)
+def test_cached_matches_naive_greedy(tiny_model, prompt_len, new_tokens):
+    torch.manual_seed(1)
+    idx = torch.randint(0, 100, (1, prompt_len))
+    naive = generate(tiny_model, idx, new_tokens, use_cache=False)
+    cached = generate(tiny_model, idx, new_tokens, use_cache=True)
+    assert torch.equal(naive, cached)  # token ids: must be exactly equal
+
+
+def test_cached_matches_naive_sampling(tiny_model):
+    idx = torch.tensor([[1, 2, 3]])
+    kwargs = {"temperature": 1.0, "top_p": 0.9, "seed": 7}
+    naive = generate(tiny_model, idx, 20, use_cache=False, **kwargs)
+    cached = generate(tiny_model, idx, 20, use_cache=True, **kwargs)
+    assert torch.equal(naive, cached)  # same seed, same draws, same tokens
