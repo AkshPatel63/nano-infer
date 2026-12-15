@@ -49,7 +49,7 @@ def generate(
         return idx
 
     # Prefill: run the whole prompt once; this fills every layer's cache.
-    cache = KVCache(model.cfg.n_layers)
+    cache = KVCache(model.cfg.n_layers, model.cfg.context_length)
     next_logits = model(idx[:, -context_length:], cache=cache)[:, -1, :]
 
     for step in range(max_new_tokens):
@@ -65,7 +65,7 @@ def generate(
             next_logits = model(next_id, cache=cache)[:, -1, :]
         else:
             # Cache full (no position left): start over on the last
-            # context_length tokens. Same result as naive; step 7 improves this.
-            cache = KVCache(model.cfg.n_layers)
+            # context length tokens same result as naive.
+            cache = KVCache(model.cfg.n_layers, model.cfg.context_length)
             next_logits = model(idx[:, -context_length:], cache=cache)[:, -1, :]
     return idx
