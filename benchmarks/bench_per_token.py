@@ -6,6 +6,7 @@ Three lines, all GPT-2 124M, batch 1:
   cached (prealloc) the step-7 preallocated KV cache
 
 Writes a CSV and a PNG chart to benchmarks/results/.
+Run with --replot to redraw every chart from the saved CSVs without timing anything.
 """
 
 import argparse
@@ -21,6 +22,13 @@ from nanoinfer.models.gpt2 import GPT2Model
 from nanoinfer.utils import get_device
 
 RESULTS_DIR = Path(__file__).parent / "results"
+TITLE = "GPT-2 124M decode step time vs. position ({}, fp32, batch 1)"
+# Same color for a line in both panels (matplotlib otherwise colors by draw order).
+COLORS = {
+    "naive": "tab:blue",
+    "cached (cat)": "tab:orange",
+    "cached (prealloc)": "tab:green",
+}
 
 
 class CatKVCache:
@@ -131,6 +139,16 @@ def save_csv(lines, path):
                 writer.writerow([name, pos, f"{ms:.3f}"])
 
 
+def load_csv(path):
+    """Inverse of save_csv: rebuild {line name: [(position, ms), ...]}."""
+    lines = {}
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            point = (int(row["position"]), float(row["ms"]))
+            lines.setdefault(row["line"], []).append(point)
+    return lines
+
+
 def save_plot(lines, window, title, path):
     import matplotlib.pyplot as plt  # only needed for the chart
 
@@ -138,9 +156,10 @@ def save_plot(lines, window, title, path):
     for name, points in lines.items():
         pts = points if name == "naive" else smooth(points, window)
         xs, ys = zip(*pts)
-        ax_all.plot(xs, ys, label=name, marker="o" if name == "naive" else None)
+        marker = "o" if name == "naive" else None
+        ax_all.plot(xs, ys, label=name, color=COLORS[name], marker=marker)
         if name != "naive":
-            ax_cached.plot(xs, ys, label=name)
+            ax_cached.plot(xs, ys, label=name, color=COLORS[name])
 
     ax_all.set_title("All three")
     ax_cached.set_title("Cached only (zoomed)")
@@ -164,7 +183,19 @@ def main():
     parser.add_argument("--naive-every", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--window", type=int, default=16)
+    parser.add_argument(
+        "--replot", action="store_true", help="redraw charts from saved CSVs, no timing"
+    )
     args = parser.parse_args()
+
+    if args.replot:
+        for csv_path in sorted(RESULTS_DIR.glob("per_token_*.csv")):
+            device_name = csv_path.stem.removeprefix("per_token_")
+            png_path = csv_path.with_suffix(".png")
+            title = TITLE.format(device_name)
+            save_plot(load_csv(csv_path), args.window, title, png_path)
+            print(f"redrew {png_path}")
+        return
 
     device = get_device(args.device)
     model = GPT2Model.from_pretrained().to(device)
@@ -196,7 +227,7 @@ def main():
     RESULTS_DIR.mkdir(exist_ok=True)
     stem = RESULTS_DIR / f"per_token_{device.type}"
     save_csv(lines, stem.with_suffix(".csv"))
-    title = f"GPT-2 124M decode step time vs. position ({device.type}, fp32, batch 1)"
+    title = TITLE.format(device.type)
     save_plot(lines, args.window, title, stem.with_suffix(".png"))
     print(f"wrote {stem}.csv and {stem}.png")
 
