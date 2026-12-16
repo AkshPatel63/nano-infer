@@ -16,6 +16,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "matplotlib>=3.10.9",
+    "modal>=1.6.4",
     "pytest>=8",
     "ruff>=0.17.5",
     "transformers>=4.51",
