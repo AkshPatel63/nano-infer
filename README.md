@@ -5,7 +5,7 @@
 
 An LLM inference engine built from scratch in PyTorch, focused on **speed and correctness**: every step is verified against Hugging Face `transformers`.
 
-**Status: GPT-2 (124M) runs end to end, matching Hugging Face. Next: benchmarks and a KV cache, then Qwen3 0.6B.**
+**Status: GPT-2 (124M) with a KV cache, matching Hugging Face and benchmarked on CPU, Apple GPU (MPS) and an NVIDIA L4. Next: Qwen3 0.6B.**
 
 ## Results
 
@@ -41,13 +41,14 @@ uv run pytest -m slow    # full comparisons against Hugging Face's GPT-2
 
 ## Roadmap
 
-## Roadmap
-
 - ✅ **GPT-2 from scratch, verified against Hugging Face** (v0.1.0)
   - ✅ Model, weight loading, logits match
   - ✅ Greedy generation matching Hugging Face, sampling (temperature, top-k, top-p), seeds
   - ✅ CLI and automatic device selection
-- ⬜ Benchmarks + KV cache on GPT-2 (time to first token, per-token latency, tokens/sec, memory)
+- ✅ **Benchmarks + KV cache on GPT-2** (v0.2.0)
+  - ✅ Benchmarks: time to first token, decode tokens/sec, per-token time vs. position, Hugging Face baseline
+  - ✅ KV cache with prefill + decode, then preallocated buffers
+  - ✅ Results on CPU, MPS and an NVIDIA L4
 - ⬜ Qwen3 0.6B support (RoPE, RMSNorm, grouped-query attention, SwiGLU, chat template)
 - ⬜ Single-request speed: bf16, `torch.compile`, correctness harness (KL divergence, top-1 agreement), GPU benchmarks
 - ⬜ Continuous batching
