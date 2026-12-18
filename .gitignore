@@ -241,3 +241,4 @@ benchmarks/results/raw/
 
 # macOS
 .DS_Store
+scripts/
