@@ -64,7 +64,7 @@ def bench():
 
     subprocess.run(["nvidia-smi"], check=True)  # record the hardware
     # The CPU sets the speed when launch-bound, so record which one we got.
-    subprocess.run("lscpu | grep -E 'Model name|^CPU\\(s\\)'", shell=True)
+    subprocess.run("lscpu | grep -E 'Model name|^CPU\\(s\\)'", shell=True, check=False)
     for script in ("bench_generate.py", "bench_per_token.py"):
         subprocess.run(
             ["python", f"/root/benchmarks/{script}", "-d", "cuda"], check=True
@@ -84,6 +84,7 @@ def quick(label):
     subprocess.run(
         "lscpu | grep -E 'Model name|^CPU\\(s\\)'; cat /sys/fs/cgroup/cpu.max",
         shell=True,
+        check=False,
     )
     subprocess.run(
         ["python", "/root/benchmarks/bench_generate.py", "-d", "cuda"], check=True
