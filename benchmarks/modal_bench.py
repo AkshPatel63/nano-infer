@@ -1,8 +1,10 @@
 """Run the M2 benchmarks on a CUDA GPU with Modal.
 
 Usage (from the repo root):
-    uv run modal run benchmarks/modal_bench.py           # run both benchmarks
-    uv run modal run benchmarks/modal_bench.py::smoke    # check the image only
+    uv run modal run benchmarks/modal_bench.py::main              # both benchmarks, L4
+    uv run modal run benchmarks/modal_bench.py::main --gpu H100   # same, on an H100
+    uv run modal run benchmarks/modal_bench.py::compare_cpu       # default vs 4 reserved CPUs
+    uv run modal run benchmarks/modal_bench.py::smoke             # check the image only
 """
 
 from pathlib import Path
@@ -61,6 +63,8 @@ def bench():
     from pathlib import Path
 
     subprocess.run(["nvidia-smi"], check=True)  # record the hardware
+    # The CPU sets the speed when launch-bound, so record which one we got.
+    subprocess.run("lscpu | grep -E 'Model name|^CPU\\(s\\)'", shell=True)
     for script in ("bench_generate.py", "bench_per_token.py"):
         subprocess.run(
             ["python", f"/root/benchmarks/{script}", "-d", "cuda"], check=True
@@ -70,10 +74,37 @@ def bench():
     return {p.name: p.read_bytes() for p in results.glob("per_token_cuda.*")}
 
 
+@app.function(image=image, gpu="L4", timeout=10 * 60)
+def quick(label):
+    """Only bench_generate: a fast tok/s check for CPU-share experiments."""
+    import subprocess
+
+    print(f"\n######## {label} ########")
+    # CPU model and cores, plus the container's CPU limit (may be hidden by the sandbox).
+    subprocess.run(
+        "lscpu | grep -E 'Model name|^CPU\\(s\\)'; cat /sys/fs/cgroup/cpu.max",
+        shell=True,
+    )
+    subprocess.run(
+        ["python", "/root/benchmarks/bench_generate.py", "-d", "cuda"], check=True
+    )
+
+
 @app.local_entrypoint()
-def main():
-    files = bench.remote()
+def main(gpu: str = "L4"):
+    files = bench.with_options(gpu=gpu).remote()
     out_dir = ROOT / "benchmarks" / "results"
+    # L4 keeps the original names; other GPUs get a suffix so nothing is overwritten.
+    suffix = "" if gpu == "L4" else f"_{gpu.lower()}"
     for name, data in files.items():
-        (out_dir / name).write_bytes(data)
-        print("saved", out_dir / name)
+        path = out_dir / name.replace("cuda", f"cuda{suffix}")
+        path.write_bytes(data)
+        print("saved", path)
+
+
+@app.local_entrypoint()
+def compare_cpu(gpu: str = "L4", cpu: float = 4.0, rounds: int = 2):
+    """Same GPU, default CPU share vs. `cpu` reserved cores, back to back."""
+    for r in range(1, rounds + 1):
+        quick.with_options(gpu=gpu).remote(f"{gpu}, default CPU, round {r}")
+        quick.with_options(gpu=gpu, cpu=cpu).remote(f"{gpu}, cpu={cpu}, round {r}")
