@@ -11,6 +11,7 @@ dependencies = [
     "tiktoken>=0.8",
     "safetensors>=0.4",
     "huggingface-hub>=0.26",
+    "tokenizers>=0.23.3",
 ]
 
 [dependency-groups]
