@@ -1,7 +1,11 @@
+"""Qwen3 (dense), written from scratch."""
+
 import json
 from dataclasses import dataclass
 
+import torch
 from huggingface_hub import hf_hub_download
+from torch import nn
 
 
 @dataclass
@@ -57,3 +61,81 @@ class Qwen3Config:
         path = hf_hub_download(repo_id=repo_id, filename="config.json")
         with open(path) as f:
             return cls.from_hf(json.load(f))
+
+
+class RMSNorm(nn.Module):
+    """RMS normalization: scale by 1/rms(x), then by a learned weight. No mean, no bias."""
+
+    def __init__(self, dim, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+
+class MLP(nn.Module):
+    """SwiGLU feed-forward: down(silu(gate(x)) * up(x))."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.gate_proj = nn.Linear(
+            cfg.emb_dim, cfg.hidden_dim, bias=False
+        )  # 1024 -> 3072
+        self.up_proj = nn.Linear(
+            cfg.emb_dim, cfg.hidden_dim, bias=False
+        )  # 1024 -> 3072
+        self.down_proj = nn.Linear(
+            cfg.hidden_dim, cfg.emb_dim, bias=False
+        )  # 3072 -> 1024
+
+
+class Attention(nn.Module):
+    """Grouped-query attention: n_heads query heads share n_kv_heads key/value heads."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.q_proj = nn.Linear(
+            cfg.emb_dim, cfg.n_heads * cfg.head_dim, bias=False
+        )  # 1024 -> 2048
+        self.k_proj = nn.Linear(
+            cfg.emb_dim, cfg.n_kv_heads * cfg.head_dim, bias=False
+        )  # 1024 -> 1024
+        self.v_proj = nn.Linear(
+            cfg.emb_dim, cfg.n_kv_heads * cfg.head_dim, bias=False
+        )  # 1024 -> 1024
+        self.o_proj = nn.Linear(
+            cfg.n_heads * cfg.head_dim, cfg.emb_dim, bias=False
+        )  # 2048 -> 1024
+        self.q_norm = RMSNorm(
+            cfg.head_dim, cfg.rms_eps
+        )  # per head, shared across heads
+        self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_eps)
+
+
+class Block(nn.Module):
+    """One transformer layer: pre-norm attention, then pre-norm MLP, each with a residual."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.input_layernorm = RMSNorm(cfg.emb_dim, cfg.rms_eps)  # like GPT-2's ln_1
+        self.self_attn = Attention(cfg)
+        self.post_attention_layernorm = RMSNorm(
+            cfg.emb_dim, cfg.rms_eps
+        )  # like ln_2 (still pre-norm)
+        self.mlp = MLP(cfg)
+
+
+class Qwen3Model(nn.Module):
+    """Qwen3 dense decoder: embeddings -> n_layers blocks -> final norm -> lm_head."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.embed_tokens = nn.Embedding(
+            cfg.vocab_size, cfg.emb_dim
+        )  # like GPT-2's wte; no wpe (RoPE)
+        self.layers = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
+        self.norm = RMSNorm(cfg.emb_dim, cfg.rms_eps)  # like ln_f
+        self.lm_head = nn.Linear(cfg.emb_dim, cfg.vocab_size, bias=False)
+        if cfg.tie_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
