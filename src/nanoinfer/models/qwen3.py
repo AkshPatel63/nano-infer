@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 from huggingface_hub import hf_hub_download
 from torch import nn
+
 from nanoinfer.weights import load_hf_checkpoint
 
 
@@ -71,6 +72,12 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x):
+        dtype = x.dtype
+        x = x.float()  # normalize in fp32, even for a bf16 model
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * x.to(dtype)  # cast back, then scale (same order as HF)
 
 
 class MLP(nn.Module):
