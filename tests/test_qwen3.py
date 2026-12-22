@@ -10,6 +10,7 @@ import pytest
 import torch
 from transformers import Qwen3Config as HFConfig
 from transformers import Qwen3ForCausalLM
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
 from nanoinfer.models.qwen3 import (
     MLP,
@@ -17,6 +18,7 @@ from nanoinfer.models.qwen3 import (
     Block,
     Qwen3Config,
     Qwen3Model,
+    RMSNorm,
     load_hf_weights,
 )
 from nanoinfer.weights import load_hf_checkpoint
@@ -133,3 +135,25 @@ def test_pretrained_weights_match_checkpoint():
     ours = model.state_dict()
     for name, t in load_hf_checkpoint("Qwen/Qwen3-0.6B").items():
         assert torch.equal(ours[name.removeprefix("model.")], t.float()), name
+
+
+# --- RMSNorm ---
+
+
+def test_rmsnorm_gives_unit_rms():
+    x = torch.randn(2, 5, 64) * 7
+    y = RMSNorm(64)(x)  # weight starts at ones
+    rms = y.pow(2).mean(-1).sqrt()
+    torch.testing.assert_close(rms, torch.ones(2, 5))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rmsnorm_matches_hf(dtype):
+    torch.manual_seed(0)
+    ours, hf = RMSNorm(64).to(dtype), Qwen3RMSNorm(64, eps=1e-6).to(dtype)
+    w = torch.randn(64).to(dtype)
+    with torch.no_grad():
+        ours.weight.copy_(w)
+        hf.weight.copy_(w)
+    x = torch.randn(2, 5, 64).to(dtype) * 3
+    assert torch.equal(ours(x), hf(x))
