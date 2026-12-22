@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 from huggingface_hub import hf_hub_download
 from torch import nn
+from nanoinfer.weights import load_hf_checkpoint
 
 
 @dataclass
@@ -139,3 +140,45 @@ class Qwen3Model(nn.Module):
         self.lm_head = nn.Linear(cfg.emb_dim, cfg.vocab_size, bias=False)
         if cfg.tie_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
+
+    @classmethod
+    def from_pretrained(cls, repo_id="Qwen/Qwen3-0.6B", dtype=torch.float32):
+        """Build the model from the Hub: config, then weights, then cast to
+        dtype."""
+        model = cls(Qwen3Config.from_pretrained(repo_id))
+        load_hf_weights(model, load_hf_checkpoint(repo_id))
+        return model.to(dtype).eval()
+
+
+def load_hf_weights(model, hf):
+    """Copy a Hugging Face Qwen3 state dict into our model, with strict checks."""
+    sd = model.state_dict()  # shares memory with the model's parameters
+    tied = model.cfg.tie_embeddings
+    loaded = set()
+
+    with torch.no_grad():
+        for name, t in hf.items():
+            # tied: lm_head is embed_tokens; check, then skip the duplicate
+            if name == "lm_head.weight" and tied:
+                if not torch.equal(t, hf["model.embed_tokens.weight"]):
+                    raise ValueError(
+                        "lm_head.weight differs from embed_tokens, "
+                        "but the config says tied"
+                    )
+                continue
+
+            name = name.removeprefix("model.")
+            if name not in sd:
+                raise KeyError(f"unexpected weight in checkpoint: {name}")
+            if sd[name].shape != t.shape:
+                raise ValueError(
+                    f"{name}: checkpoint {tuple(t.shape)} "
+                    f"vs model {tuple(sd[name].shape)}"
+                )
+            sd[name].copy_(t)  # also converts dtype (bf16 -> fp32 is exact)
+            loaded.add(name)
+
+    expected = set(sd) - ({"lm_head.weight"} if tied else set())
+    missing = expected - loaded
+    if missing:
+        raise ValueError(f"weights missing from checkpoint: {sorted(missing)}")
