@@ -11,6 +11,7 @@ import torch
 from transformers import AutoConfig, Qwen3ForCausalLM
 from transformers import Qwen3Config as HFConfig
 from transformers.models.qwen3.modeling_qwen3 import (
+    Qwen3Attention,
     Qwen3MLP,
     Qwen3RMSNorm,
     Qwen3RotaryEmbedding,
@@ -226,3 +227,44 @@ def test_rope_scores_depend_only_on_distance():
 
     torch.testing.assert_close(score(3, 1), score(103, 101))
     assert not torch.allclose(score(3, 1), score(3, 2))  # distance changes it
+
+
+# --- Attention ---
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_attention_matches_hf(dtype):
+    """4 q heads, 2 kv heads: also checks the GQA pairing (h // group_size)."""
+    torch.manual_seed(0)
+    hf_cfg = HFConfig(
+        hidden_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=32
+    )
+    hf_cfg._attn_implementation = "eager"
+    hf = Qwen3Attention(hf_cfg, layer_idx=0).to(dtype)
+    with torch.no_grad():  # QK-norm weights start at ones; make them matter
+        hf.q_norm.weight.normal_()
+        hf.k_norm.weight.normal_()
+    cfg = Qwen3Config.from_hf(hf_cfg.to_dict())
+    ours = Attention(cfg).to(dtype)
+    ours.load_state_dict(hf.state_dict())
+
+    T = 6
+    x = torch.randn(2, T, 64).to(dtype)
+    pos = torch.arange(T)[None].expand(2, -1)
+    rope = Qwen3RotaryEmbedding(hf_cfg)(x, pos)
+    mask = torch.full((T, T), float("-inf")).triu(1).to(dtype)[None, None]
+    expected, _ = hf(x, position_embeddings=rope, attention_mask=mask)
+
+    cos, sin = rope_tables(cfg.head_dim, T, cfg.rope_theta)
+    assert torch.equal(ours(x, cos, sin), expected)
+
+
+def test_attention_is_causal():
+    """Changing later tokens must not change the outputs of earlier ones."""
+    cfg = Qwen3Config(emb_dim=64, n_heads=4, n_kv_heads=2, head_dim=32)
+    attn = Attention(cfg)
+    cos, sin = rope_tables(cfg.head_dim, 6, cfg.rope_theta)
+    x = torch.randn(1, 6, 64)
+    y = x.clone()
+    y[:, 4:] = torch.randn(1, 2, 64)  # change only the last two tokens
+    torch.testing.assert_close(attn(x, cos, sin)[:, :4], attn(y, cos, sin)[:, :4])
