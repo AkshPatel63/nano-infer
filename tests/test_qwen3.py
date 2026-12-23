@@ -8,9 +8,14 @@ no download, fast enough for CI. The pretrained test loads Qwen3-0.6B
 
 import pytest
 import torch
+from transformers import AutoConfig, Qwen3ForCausalLM
 from transformers import Qwen3Config as HFConfig
-from transformers import Qwen3ForCausalLM
-from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP, Qwen3RMSNorm
+from transformers.models.qwen3.modeling_qwen3 import (
+    Qwen3MLP,
+    Qwen3RMSNorm,
+    Qwen3RotaryEmbedding,
+    apply_rotary_pos_emb,
+)
 
 from nanoinfer.models.qwen3 import (
     MLP,
@@ -19,7 +24,9 @@ from nanoinfer.models.qwen3 import (
     Qwen3Config,
     Qwen3Model,
     RMSNorm,
+    apply_rope,
     load_hf_weights,
+    rope_tables,
 )
 from nanoinfer.weights import load_hf_checkpoint
 
@@ -179,3 +186,43 @@ def test_mlp_matches_hf(dtype):
     ours.load_state_dict(hf.state_dict())
     x = torch.randn(2, 5, 64).to(dtype)
     assert torch.equal(ours(x), hf(x))
+
+
+# --- RoPE ---
+
+
+@pytest.fixture(scope="module")
+def hf_rope():
+    return Qwen3RotaryEmbedding(AutoConfig.from_pretrained("Qwen/Qwen3-0.6B"))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("start, T", [(0, 7), (5, 1), (40_000, 3)])
+def test_rope_matches_hf(hf_rope, dtype, start, T):
+    """Prefill (from 0), a decode step (one token at 5), and far positions."""
+    cos, sin = rope_tables(CFG.head_dim, CFG.context_length, CFG.rope_theta)
+    torch.manual_seed(0)
+    x = torch.randn(2, CFG.n_heads, T, CFG.head_dim).to(dtype)
+    pos = torch.arange(start, start + T)[None].expand(2, -1)
+    expected, _ = apply_rotary_pos_emb(x, x, *hf_rope(x, pos))
+    ours = apply_rope(x, cos[start : start + T], sin[start : start + T])
+    assert torch.equal(ours, expected)
+
+
+def test_rope_keeps_length():
+    """A rotation only changes direction, never length."""
+    cos, sin = rope_tables(64, 100, 1e6)
+    x = torch.randn(1, 2, 100, 64)
+    torch.testing.assert_close(apply_rope(x, cos, sin).norm(dim=-1), x.norm(dim=-1))
+
+
+def test_rope_scores_depend_only_on_distance():
+    """q at m, k at n: the score depends on n - m, not on where they sit."""
+    cos, sin = rope_tables(64, 200, 1e6)
+    q, k = torch.randn(64), torch.randn(64)
+
+    def score(m, n):
+        return apply_rope(q, cos[m], sin[m]) @ apply_rope(k, cos[n], sin[n])
+
+    torch.testing.assert_close(score(3, 1), score(103, 101))
+    assert not torch.allclose(score(3, 1), score(3, 2))  # distance changes it
