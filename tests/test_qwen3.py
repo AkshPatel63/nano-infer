@@ -10,7 +10,7 @@ import pytest
 import torch
 from transformers import Qwen3Config as HFConfig
 from transformers import Qwen3ForCausalLM
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
+from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP, Qwen3RMSNorm
 
 from nanoinfer.models.qwen3 import (
     MLP,
@@ -156,4 +156,26 @@ def test_rmsnorm_matches_hf(dtype):
         ours.weight.copy_(w)
         hf.weight.copy_(w)
     x = torch.randn(2, 5, 64).to(dtype) * 3
+    assert torch.equal(ours(x), hf(x))
+
+
+# --- MLP ---
+
+
+def test_mlp_is_per_token():
+    """Each token goes through the MLP on its own: no mixing across positions."""
+    cfg = Qwen3Config(emb_dim=64, hidden_dim=96)
+    mlp = MLP(cfg)
+    x = torch.randn(1, 5, 64)
+    torch.testing.assert_close(mlp(x)[:, 2], mlp(x[:, 2:3])[:, 0])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_mlp_matches_hf(dtype):
+    torch.manual_seed(0)
+    hf_cfg = HFConfig(hidden_size=64, intermediate_size=96)
+    hf = Qwen3MLP(hf_cfg).to(dtype)
+    ours = MLP(Qwen3Config.from_hf(hf_cfg.to_dict())).to(dtype)
+    ours.load_state_dict(hf.state_dict())
+    x = torch.randn(2, 5, 64).to(dtype)
     assert torch.equal(ours(x), hf(x))
