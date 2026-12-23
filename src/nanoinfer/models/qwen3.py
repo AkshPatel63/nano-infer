@@ -95,6 +95,10 @@ class MLP(nn.Module):
             cfg.hidden_dim, cfg.emb_dim, bias=False
         )  # 3072 -> 1024
 
+    def forward(self, x):
+        # (B, T, 1024) -> gate, up: (B, T, 3072) down proj -> (B, T, 1024)
+        return self.down_proj(nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
 
 class Attention(nn.Module):
     """Grouped-query attention: n_heads query heads share n_kv_heads key/value heads."""
