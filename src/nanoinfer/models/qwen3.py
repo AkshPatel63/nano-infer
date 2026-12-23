@@ -149,6 +149,41 @@ class Attention(nn.Module):
         )  # per head, shared across heads
         self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_eps)
 
+    def forward(self, x, cos, sin):
+        """x: (B, T, emb_dim); cos, sin: (T, head_dim), already sliced to x's positions."""
+
+        B, T, _ = x.shape
+        H, KV, D = self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim
+
+        # project, split into heads, QK-norm each head over its own D dims
+
+        q = self.q_norm(self.q_proj(x).view(B, T, H, D))  # (B, T, 16, 128)
+        k = self.k_norm(self.k_proj(x).view(B, T, KV, D))  # (B, T, 8, 128)
+        v = self.v_proj(x).view(B, T, KV, D)  # (B, T, 8, 128)
+
+        # heads next to batch, roatate the q and k by their positions
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+
+        # will handle kv cache later
+
+        k = k.repeat_interleave(self.cfg.group_size, dim=1)  # (B, 16, T_total, 128)
+        v = v.repeat_interleave(self.cfg.group_size, dim=1)
+
+        T_total = k.shape[2]  # every token we can look at
+        start_pos = T_total - T  # Tokens before this call (0 without a cache)
+        scores = (q @ k.transpose(-2, -1)) * D**-0.5  #  (B, 16, T, T_total)
+
+        # causal mask, built for just this call: hide column j from row i if j > start_pos + i
+        mask = torch.ones(T, T_total, dtype=torch.bool, device=x.device)
+        mask = mask.triu(diagonal=start_pos + 1)
+        scores = scores.masked_fill(mask, float("-inf"))
+
+        weights = torch.softmax(scores.float(), dim=-1).to(q.dtype)  # sum in fp32
+        out = weights @ v  # (B, 16, T, 128)
+        out = out.transpose(1, 2).reshape(B, T, H * D)  # merge heads: (B, T, 2048)
+        return self.o_proj(out)  # (B, T, 1024)
+
 
 class Block(nn.Module):
     """One transformer layer: pre-norm attention, then pre-norm MLP, each with a residual."""
