@@ -100,6 +100,32 @@ class MLP(nn.Module):
         return self.down_proj(nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+def rope_tables(head_dim, context_length, theta):
+    """Precompute RoPE cos and sin for every position: each (context_length, head_dim), fp32."""
+    # one frequency per pair
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim)
+    )
+
+    positions = torch.arange(context_length, dtype=torch.float)
+    angles = positions[:, None] * inv_freq[None, :]  # (context_length, head_dim/2)
+    angles = torch.cat((angles, angles), dim=-1)  # written twice: half-split pairing
+
+    return angles.cos(), angles.sin()
+
+
+def rotate_half(x):
+    """[x1 | x2] -> [-x2 | x1], over the last dim."""
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rope(x, cos, sin):
+    """Rotate x (B, H, T, head_dim) by its positions; cos, sin are (T, head_dim)."""
+    cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+    return x * cos + rotate_half(x) * sin
+
+
 class Attention(nn.Module):
     """Grouped-query attention: n_heads query heads share n_kv_heads key/value heads."""
 
