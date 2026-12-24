@@ -218,6 +218,31 @@ class Qwen3Model(nn.Module):
         if cfg.tie_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
 
+        # RoPE cos/sin for every position, shared by all layers; not in state_dict
+        cos, sin = rope_tables(cfg.head_dim, cfg.context_length, cfg.rope_theta)
+        self.register_buffer("cos", cos, persistent=False)  # (context_length, head_dim)
+        self.register_buffer("sin", sin, persistent=False)
+
+    def forward(self, idx):
+        """idx: (B, T) token ids -> logits (B, T, vocab_size)."""
+        _, T = idx.shape
+        start_pos = 0  # Day 10: cache.length (tokens already cached)
+        if start_pos + T > self.cfg.context_length:
+            raise ValueError(
+                f"sequence length {start_pos + T} exceeds "
+                f"context length {self.cfg.context_length}"
+            )
+
+        # this call's rows of the RoPE table, given to every layer
+        cos = self.cos[start_pos : start_pos + T]  # (T, head_dim)
+        sin = self.sin[start_pos : start_pos + T]
+
+        x = self.embed_tokens(idx)  # (B, T, emb_dim); no wpe, position is RoPE
+        for block in self.layers:
+            x = block(x, cos, sin)
+        x = self.norm(x)
+        return self.lm_head(x)  # (B, T, vocab_size)
+
     @classmethod
     def from_pretrained(cls, repo_id="Qwen/Qwen3-0.6B", dtype=torch.float32):
         """Build the model from the Hub: config, then weights, then cast to
