@@ -197,6 +197,11 @@ class Block(nn.Module):
         )  # like ln_2 (still pre-norm)
         self.mlp = MLP(cfg)
 
+    def forward(self, x, cos, sin):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x
+
 
 class Qwen3Model(nn.Module):
     """Qwen3 dense decoder: embeddings -> n_layers blocks -> final norm -> lm_head."""
