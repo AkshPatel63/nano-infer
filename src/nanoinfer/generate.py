@@ -27,6 +27,7 @@ def generate(
 ):
     """Generate tokens after idx (B, T). Returns (B, T + new tokens).
 
+    eos_id: one stop token id, or a list of them; generation stops at any of them.
     temperature=0 means greedy (always the top token).
     temperature>0 means sampling, optionally narrowed with top_k and/or top_p.
     A seed makes sampling reproducible.
@@ -36,6 +37,16 @@ def generate(
     context_length = model.cfg.context_length
     generator = torch.Generator().manual_seed(seed) if seed is not None else None
 
+    # eos_id may be one id (GPT-2) or several (Qwen3: <|im_end|>, <|endoftext|>)
+    if eos_id is None:
+        stop_ids = None
+    else:
+        ids = [eos_id] if isinstance(eos_id, int) else list(eos_id)
+        stop_ids = torch.tensor(ids, device=idx.device)
+
+    def is_stop(next_id):
+        return stop_ids is not None and bool(torch.isin(next_id, stop_ids).all())
+
     if not use_cache:
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -context_length:]  # crop to what the model can see
@@ -44,23 +55,25 @@ def generate(
                 next_logits, temperature, top_k, top_p, generator
             )
             idx = torch.cat([idx, next_id], dim=1)
-            if eos_id is not None and (next_id == eos_id).all():
+            if is_stop(next_id):
                 break
         return idx
 
     # Prefill: run the whole prompt once; this fills every layer's cache.
-    cache = KVCache(model.cfg.n_layers, model.cfg.context_length)
+    # Only as many slots as this call can fill: Qwen3's full 40,960 would be GBs.
+    max_len = min(context_length, idx.shape[1] + max_new_tokens)
+    cache = KVCache(model.cfg.n_layers, max_len)
     next_logits = model(idx[:, -context_length:], cache=cache)[:, -1, :]
 
     for step in range(max_new_tokens):
         next_id = _pick_next_token(next_logits, temperature, top_k, top_p, generator)
         idx = torch.cat([idx, next_id], dim=1)
-        if eos_id is not None and (next_id == eos_id).all():
+        if is_stop(next_id):
             break
         if step == max_new_tokens - 1:
             break  # last token picked: no need to predict another one
 
-        if cache.length < context_length:
+        if cache.length < cache.max_len:
             # Decode: feed ONLY the new token; old tokens' k, v come from the cache.
             next_logits = model(next_id, cache=cache)[:, -1, :]
         else:
