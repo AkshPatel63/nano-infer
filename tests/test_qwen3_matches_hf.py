@@ -14,6 +14,7 @@ import torch
 from transformers import AutoModelForCausalLM, Qwen3ForCausalLM
 from transformers import Qwen3Config as HFConfig
 
+from nanoinfer.generate import generate
 from nanoinfer.models.qwen3 import Qwen3Config, Qwen3Model, load_hf_weights
 from nanoinfer.tokenizer import Qwen3Tokenizer
 
@@ -117,3 +118,31 @@ def test_pretrained_bf16_matches_hf(tok):
         print(f"\n  {name:8s} TOKENS {idx.shape[1]:3d}  GAP {gap:.2e}")
         assert torch.equal(nano_logits.argmax(-1), hf_logits.argmax(-1)), name
         torch.testing.assert_close(nano_logits, hf_logits, atol=1e-1, rtol=1e-2)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("prompt", PROMPTS.values(), ids=PROMPTS.keys())
+def test_greedy_generation_matches_hf(prompt, tok, hf_qwen3, nano_qwen3):
+    """Greedy generation: our loop must produce exactly the same tokens as HF's."""
+    idx = encode(tok, prompt)
+    with torch.no_grad():
+        expected = hf_qwen3.generate(
+            idx,
+            attention_mask=torch.ones_like(idx),
+            max_new_tokens=50,
+            do_sample=False,  # Qwen3's generation_config samples by default
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            eos_token_id=tok.stop_ids,
+            pad_token_id=tok.endoftext_id,
+        )
+    actual = generate(nano_qwen3, idx, max_new_tokens=50, eos_id=tok.stop_ids)
+
+    n_prompt = idx.shape[1]
+    nano_new = actual[0, n_prompt:].tolist()
+    hf_new = expected[0, n_prompt:].tolist()
+    print(f"\n\n  PROMPT  {prompt!r}")
+    print(f"  NANO    {tok.decode(nano_new)!r}")
+    print(f"  HF      {tok.decode(hf_new)!r}")
+    assert nano_new == hf_new
