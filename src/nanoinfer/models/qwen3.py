@@ -149,7 +149,7 @@ class Attention(nn.Module):
         )  # per head, shared across heads
         self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_eps)
 
-    def forward(self, x, cos, sin):
+    def forward(self, x, cos, sin, cache=None, layer_idx=None):
         """x: (B, T, emb_dim); cos, sin: (T, head_dim), already sliced to x's positions."""
 
         B, T, _ = x.shape
@@ -165,7 +165,9 @@ class Attention(nn.Module):
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
 
-        # will handle kv cache later
+        if cache is not None:
+            # store the new tokens' k, v (8 heads, k already rotated); get old + new back
+            k, v = cache.update(layer_idx, k, v)  # [B, 8, T_total, 128]
 
         k = k.repeat_interleave(self.cfg.group_size, dim=1)  # (B, 16, T_total, 128)
         v = v.repeat_interleave(self.cfg.group_size, dim=1)
@@ -197,8 +199,8 @@ class Block(nn.Module):
         )  # like ln_2 (still pre-norm)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, cos, sin):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+    def forward(self, x, cos, sin, cache=None, layer_idx=None):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache, layer_idx)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -223,10 +225,11 @@ class Qwen3Model(nn.Module):
         self.register_buffer("cos", cos, persistent=False)  # (context_length, head_dim)
         self.register_buffer("sin", sin, persistent=False)
 
-    def forward(self, idx):
+    def forward(self, idx, cache=None):
         """idx: (B, T) token ids -> logits (B, T, vocab_size)."""
         _, T = idx.shape
-        start_pos = 0  # Day 10: cache.length (tokens already cached)
+        # read ONCE, before any layer runs: layer 0's update would change it
+        start_pos = cache.length if cache is not None else 0
         if start_pos + T > self.cfg.context_length:
             raise ValueError(
                 f"sequence length {start_pos + T} exceeds "
@@ -238,8 +241,8 @@ class Qwen3Model(nn.Module):
         sin = self.sin[start_pos : start_pos + T]
 
         x = self.embed_tokens(idx)  # (B, T, emb_dim); no wpe, position is RoPE
-        for block in self.layers:
-            x = block(x, cos, sin)
+        for i, block in enumerate(self.layers):  # i = this layer's slot in the cache
+            x = block(x, cos, sin, cache, i)
         x = self.norm(x)
         return self.lm_head(x)  # (B, T, vocab_size)
 
