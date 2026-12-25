@@ -19,6 +19,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
     apply_rotary_pos_emb,
 )
 
+from nanoinfer.kv_cache import KVCache
 from nanoinfer.models.qwen3 import (
     MLP,
     Attention,
@@ -303,3 +304,43 @@ def test_block_matches_hf(dtype):
 
     cos, sin = rope_tables(cfg.head_dim, T, cfg.rope_theta)
     assert torch.equal(ours(x, cos, sin), expected)
+
+
+# --- KV cache ---
+
+
+@pytest.fixture(scope="module")
+def tiny_model():
+    torch.manual_seed(0)
+    cfg = Qwen3Config(
+        vocab_size=128,
+        emb_dim=64,
+        n_heads=4,
+        n_kv_heads=2,
+        head_dim=32,
+        hidden_dim=96,
+        n_layers=2,
+    )
+    return Qwen3Model(cfg).eval()
+
+
+def test_cache_matches_full_forward(tiny_model):
+    """Prefill 5 tokens, then decode 4 one at a time: same logits as one full pass."""
+    torch.manual_seed(1)
+    idx = torch.randint(0, 128, (2, 9))
+    cache = KVCache(tiny_model.cfg.n_layers, max_len=16)
+    with torch.no_grad():
+        full = tiny_model(idx)
+        steps = [tiny_model(idx[:, :5], cache=cache)]  # prefill
+        for t in range(5, 9):
+            steps.append(tiny_model(idx[:, t : t + 1], cache=cache))  # decode
+    torch.testing.assert_close(torch.cat(steps, dim=1), full)
+
+
+def test_cache_stores_kv_heads_not_q_heads(tiny_model):
+    """GQA: the cache holds the 2 kv heads, not the 4 repeated q heads."""
+    cache = KVCache(tiny_model.cfg.n_layers, max_len=16)
+    with torch.no_grad():
+        tiny_model(torch.randint(0, 128, (1, 5)), cache=cache)
+    assert cache.length == 5
+    assert tuple(cache.k[0][:, :, : cache.length].shape) == (1, 2, 5, 32)
