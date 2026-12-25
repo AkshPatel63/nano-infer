@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+import nanoinfer.generate as gen_module
 from nanoinfer.generate import generate
 from nanoinfer.models.gpt2 import GPT2Config, GPT2Model
 
@@ -76,3 +77,27 @@ def test_cached_matches_naive_sampling(tiny_model):
     naive = generate(tiny_model, idx, 20, use_cache=False, **kwargs)
     cached = generate(tiny_model, idx, 20, use_cache=True, **kwargs)
     assert torch.equal(naive, cached)  # same seed, same draws, same tokens
+
+
+def test_stops_at_any_id_in_a_list(tiny_model):
+    idx = torch.tensor([[1, 2, 3]])
+    first = generate(tiny_model, idx, max_new_tokens=1)[0, -1].item()
+    out = generate(tiny_model, idx, max_new_tokens=10, eos_id=[first + 1, first])
+    assert out.shape == (
+        1,
+        4,
+    )  # stopped right after the first token, which is in the list
+
+
+def test_cache_sized_to_prompt_plus_new_tokens(tiny_model, monkeypatch):
+    """The cache gets prompt + new token slots, not the whole context length."""
+    sizes = []
+    real_cache = gen_module.KVCache
+
+    def recording_cache(n_layers, max_len):
+        sizes.append(max_len)
+        return real_cache(n_layers, max_len)
+
+    monkeypatch.setattr(gen_module, "KVCache", recording_cache)
+    generate(tiny_model, torch.tensor([[1, 2, 3, 4, 5]]), max_new_tokens=3)
+    assert sizes == [8]  # 5 prompt + 3 new, not 32
