@@ -5,16 +5,16 @@
 
 An LLM inference engine built from scratch in PyTorch, focused on **speed and correctness**: every step is verified against Hugging Face `transformers`.
 
-**Status: GPT-2 (124M) with a KV cache, matching Hugging Face and benchmarked on CPU, Apple GPU (MPS), NVIDIA L4 and H100. Next: Qwen3 0.6B.**
+**Status: GPT-2 (124M) and Qwen3 (0.6B) with a KV cache and chat, both matching Hugging Face. Next: single-request speed on NVIDIA GPUs (static KV cache, CUDA graphs).**
 
-## Results
+## Correctness
 
-OpenAI's GPT-2 weights in nano-infer vs. Hugging Face, on five kinds of text (CPU, float32):
+Every model is checked against Hugging Face `transformers`, and every speedup has to keep the output identical:
 
-| | |
-|---|---|
-| Max logit difference | ≤ 2.5e-4 (about one part in a million) |
-| Greedy generation, 50 tokens | Identical, token for token, on all 5 prompts |
+- **GPT-2 (124M):** logits within 2.5e-4 in float32; 50-token greedy output identical on 5 prompts.
+- **Qwen3 (0.6B):** logits bit-identical in float32 and bfloat16; 50-token greedy output identical on 3 prompts.
+
+Reproduce with `uv run pytest -m slow`.
 
 ## Quickstart
 
@@ -27,16 +27,19 @@ uv sync
 
 uv run nano-infer "The cat sat on the"                                # greedy
 uv run nano-infer "Once upon a time," -n 60 -t 0.8 --top-p 0.9 -s 1   # sampling
+uv run nano-infer -m qwen3 "What is the capital of France?"           # one Qwen3 reply
+uv run nano-infer -m qwen3                                            # chat (empty line quits)
 uv run nano-infer --help                                              # all options
 ```
 
 The first run downloads GPT-2's weights (about 550 MB) and caches them.
+Qwen3-0.6B's weights are about 1.5 GB.
 
 ## Tests
 
 ```bash
 uv run pytest            # fast tests, run in CI on every push
-uv run pytest -m slow    # full comparisons against Hugging Face's GPT-2
+uv run pytest -m slow    # full comparisons against Hugging Face (GPT-2 and Qwen3)
 ```
 
 ## Roadmap
@@ -49,12 +52,15 @@ uv run pytest -m slow    # full comparisons against Hugging Face's GPT-2
   - ✅ Benchmarks: time to first token, decode tokens/sec, per-token time vs. position, Hugging Face baseline
   - ✅ KV cache with prefill + decode, then preallocated buffers
   - ✅ Results on CPU, MPS, NVIDIA L4 and H100
-- ⬜ Qwen3 0.6B support (RoPE, RMSNorm, grouped-query attention, SwiGLU, chat template)
-- ⬜ Single-request speed: bf16, `torch.compile`, correctness harness (KL divergence, top-1 agreement), GPU benchmarks
-- ⬜ Continuous batching
-- ⬜ Paged KV cache + prefix caching
-- ⬜ OpenAI-compatible server
-- ⬜ Custom Triton kernels
+- ✅ **Qwen3 0.6B, bit-exact vs. Hugging Face** (v0.3.0)
+  - ✅ RMSNorm, RoPE, grouped-query attention with QK-norm, SwiGLU, tied embeddings
+  - ✅ Chat template, KV cache for grouped-query attention, CLI chat
+- ⬜ Single-request speed on NVIDIA GPUs: static KV cache, CUDA graphs, `torch.compile`
+- ⬜ Chunked prefill + prefix caching
+- ⬜ Batching, then continuous batching
+- ⬜ OpenAI-compatible streaming server
+- ⬜ Speculative decoding, quantization (with a KL-divergence / top-1 agreement check), Triton kernels
+- ⬜ Paged KV cache
 
 ## Acknowledgements
 
