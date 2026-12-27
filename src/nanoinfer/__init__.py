@@ -1,3 +1,3 @@
 """nano-infer: an LLM inference engine built from scratch in PyTorch."""
 
-__version__ = "0.0.1"
+__version__ = "0.3.0"
