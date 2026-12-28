@@ -1,8 +1,10 @@
-"""Run the M2 benchmarks on a CUDA GPU with Modal.
+"""Run the benchmarks on a CUDA GPU with Modal.
 
 Usage (from the repo root):
-    uv run modal run benchmarks/modal_bench.py::main              # both benchmarks, L4
+    uv run modal run benchmarks/modal_bench.py::main              # M2 GPT-2 benchmarks, L4
     uv run modal run benchmarks/modal_bench.py::main --gpu H100   # same, on an H100
+    uv run modal run benchmarks/modal_bench.py::qwen3_main        # Qwen3 starting line, L4
+    uv run modal run benchmarks/modal_bench.py::qwen3_main --gpu H100 --bandwidth 3350
     uv run modal run benchmarks/modal_bench.py::compare_cpu       # default vs 4 reserved CPUs
     uv run modal run benchmarks/modal_bench.py::smoke             # check the image only
 """
@@ -31,6 +33,13 @@ image = (
         'python -c "from huggingface_hub import hf_hub_download; '
         "[hf_hub_download('openai-community/gpt2', f) for f in "
         "('model.safetensors', 'config.json', 'generation_config.json')]\""
+    )
+    # Bake Qwen3-0.6B (1.5 GB): weights, config, generation config, tokenizer.
+    .run_commands(
+        'python -c "from huggingface_hub import hf_hub_download; '
+        "[hf_hub_download('Qwen/Qwen3-0.6B', f) for f in "
+        "('model.safetensors', 'config.json', 'generation_config.json', "
+        "'tokenizer.json', 'tokenizer_config.json')]\""
     )
     # Runtime is offline: the weights must come from the image, not the Hub.
     # Code goes last: added at run time, so code edits don't rebuild the layers above.
@@ -91,6 +100,32 @@ def quick(label):
     )
 
 
+@app.function(image=image, gpu="L4", timeout=30 * 60)
+def qwen3(commit: str, bandwidth: float):
+    """Qwen3 starting-line benchmark; returns the new ledger rows."""
+    import subprocess
+
+    subprocess.run(["nvidia-smi"], check=True)  # record the hardware
+    subprocess.run("lscpu | grep -E 'Model name|^CPU\\(s\\)'", shell=True, check=False)
+    subprocess.run(
+        [
+            "python",
+            "/root/benchmarks/bench_qwen3.py",
+            "-d",
+            "cuda",
+            "--commit",
+            commit,
+            "--bandwidth",
+            str(bandwidth),
+            "--out",
+            "/tmp/rows.jsonl",
+        ],
+        check=True,
+    )
+    with open("/tmp/rows.jsonl") as f:
+        return f.read()
+
+
 @app.local_entrypoint()
 def main(gpu: str = "L4"):
     files = bench.with_options(gpu=gpu).remote()
@@ -109,3 +144,22 @@ def compare_cpu(gpu: str = "L4", cpu: float = 4.0, rounds: int = 2):
     for r in range(1, rounds + 1):
         quick.with_options(gpu=gpu).remote(f"{gpu}, default CPU, round {r}")
         quick.with_options(gpu=gpu, cpu=cpu).remote(f"{gpu}, cpu={cpu}, round {r}")
+
+
+@app.local_entrypoint()
+def qwen3_main(gpu: str = "L4", bandwidth: float = 300.0):
+    """Run the Qwen3 benchmark on `gpu`, append the rows to results/ledger.jsonl."""
+    import subprocess
+
+    commit = subprocess.run(
+        ["git", "describe", "--always", "--dirty"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    rows = qwen3.with_options(gpu=gpu).remote(commit, bandwidth)
+    ledger = ROOT / "benchmarks" / "results" / "ledger.jsonl"
+    with open(ledger, "a") as f:
+        f.write(rows)
+    print(rows)
+    print("appended to", ledger)
