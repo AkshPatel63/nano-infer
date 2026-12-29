@@ -7,6 +7,7 @@ Usage (from the repo root):
     uv run modal run benchmarks/modal_bench.py::qwen3_main --gpu H100 --bandwidth 3350
     uv run modal run benchmarks/modal_bench.py::compare_cpu       # default vs 4 reserved CPUs
     uv run modal run benchmarks/modal_bench.py::smoke             # check the image only
+    uv run modal run benchmarks/modal_bench.py::profile_main     # profile Qwen3 decode, L4
 """
 
 from pathlib import Path
@@ -163,3 +164,48 @@ def qwen3_main(gpu: str = "L4", bandwidth: float = 300.0):
         f.write(rows)
     print(rows)
     print("appended to", ledger)
+
+
+@app.function(image=image, gpu="L4", timeout=20 * 60)
+def profile_qwen3(commit: str):
+    """Profile Qwen3 decode on the GPU; returns the trace, table and summary row."""
+    import subprocess
+    from pathlib import Path
+
+    subprocess.run(["nvidia-smi"], check=True)
+    subprocess.run(
+        [
+            "python",
+            "/root/benchmarks/profile_qwen3.py",
+            "-d",
+            "cuda",
+            "--commit",
+            commit,
+            "--out-dir",
+            "/tmp/prof",
+        ],
+        check=True,
+    )
+    return {p.name: p.read_bytes() for p in Path("/tmp/prof").iterdir()}
+
+
+@app.local_entrypoint()
+def profile_main(gpu: str = "L4"):
+    """Profile Qwen3 decode on `gpu`; save the trace + table, append the row to the ledger."""
+    import subprocess
+
+    commit = subprocess.run(
+        ["git", "describe", "--always", "--dirty"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    files = profile_qwen3.with_options(gpu=gpu).remote(commit)
+    out_dir = ROOT / "benchmarks" / "results"
+    row = files.pop("profile_row.json").decode()
+    with open(out_dir / "ledger.jsonl", "a") as f:
+        f.write(row + "\n")
+    for name, data in files.items():
+        (out_dir / name).write_bytes(data)
+        print("saved", out_dir / name)
+    print(row)
