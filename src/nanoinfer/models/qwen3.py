@@ -149,36 +149,40 @@ class Attention(nn.Module):
         )  # per head, shared across heads
         self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_eps)
 
-    def forward(self, x, cos, sin, cache=None, layer_idx=None):
-        """x: (B, T, emb_dim); cos, sin: (T, head_dim), already sliced to x's positions."""
+    def forward(self, x, cos, sin, cache=None, layer_idx=None, positions=None):
+        """x: (B, T, emb_dim); cos, sin: (T, head_dim), the rows for x's positions.
 
+        positions: (T,) absolute positions of the new tokens. Needed with a
+        StaticKVCache; otherwise the new tokens are taken to be the last T slots.
+        """
         B, T, _ = x.shape
         H, KV, D = self.cfg.n_heads, self.cfg.n_kv_heads, self.cfg.head_dim
 
         # project, split into heads, QK-norm each head over its own D dims
-
         q = self.q_norm(self.q_proj(x).view(B, T, H, D))  # (B, T, 16, 128)
         k = self.k_norm(self.k_proj(x).view(B, T, KV, D))  # (B, T, 8, 128)
         v = self.v_proj(x).view(B, T, KV, D)  # (B, T, 8, 128)
 
-        # heads next to batch, roatate the q and k by their positions
+        # heads next to batch, rotate q and k by their positions
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
 
         if cache is not None:
-            # store the new tokens' k, v (8 heads, k already rotated); get old + new back
-            k, v = cache.update(layer_idx, k, v)  # [B, 8, T_total, 128]
+            # store the new tokens' k, v (8 heads, k already rotated); get the keys back:
+            # KVCache -> filled slots only, StaticKVCache -> the whole max_len buffer
+            k, v = cache.update(layer_idx, k, v, positions)  # (B, 8, T_k, 128)
 
-        k = k.repeat_interleave(self.cfg.group_size, dim=1)  # (B, 16, T_total, 128)
+        k = k.repeat_interleave(self.cfg.group_size, dim=1)  # (B, 16, T_k, 128)
         v = v.repeat_interleave(self.cfg.group_size, dim=1)
 
-        T_total = k.shape[2]  # every token we can look at
-        start_pos = T_total - T  # Tokens before this call (0 without a cache)
-        scores = (q @ k.transpose(-2, -1)) * D**-0.5  #  (B, 16, T, T_total)
+        T_k = k.shape[2]  # key slots we score against
+        if positions is None:  # no cache, or a growing one: new tokens are the last T
+            positions = torch.arange(T_k - T, T_k, device=x.device)
+        scores = (q @ k.transpose(-2, -1)) * D**-0.5  # (B, 16, T, T_k)
 
-        # causal mask, built for just this call: hide column j from row i if j > start_pos + i
-        mask = torch.ones(T, T_total, dtype=torch.bool, device=x.device)
-        mask = mask.triu(diagonal=start_pos + 1)
+        # one rule for every case: key slot j is visible to the query at position p
+        # only if j <= p (causal, and hides a static cache's empty future slots)
+        mask = torch.arange(T_k, device=x.device) > positions[:, None]  # (T, T_k)
         scores = scores.masked_fill(mask, float("-inf"))
 
         weights = torch.softmax(scores.float(), dim=-1).to(q.dtype)  # sum in fp32
@@ -199,8 +203,9 @@ class Block(nn.Module):
         )  # like ln_2 (still pre-norm)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, cos, sin, cache=None, layer_idx=None):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache, layer_idx)
+    def forward(self, x, cos, sin, cache=None, layer_idx=None, positions=None):
+        attn_in = self.input_layernorm(x)
+        x = x + self.self_attn(attn_in, cos, sin, cache, layer_idx, positions)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -225,24 +230,29 @@ class Qwen3Model(nn.Module):
         self.register_buffer("cos", cos, persistent=False)  # (context_length, head_dim)
         self.register_buffer("sin", sin, persistent=False)
 
-    def forward(self, idx, cache=None):
-        """idx: (B, T) token ids -> logits (B, T, vocab_size)."""
-        _, T = idx.shape
-        # read ONCE, before any layer runs: layer 0's update would change it
-        start_pos = cache.length if cache is not None else 0
-        if start_pos + T > self.cfg.context_length:
-            raise ValueError(
-                f"sequence length {start_pos + T} exceeds "
-                f"context length {self.cfg.context_length}"
-            )
+    def forward(self, idx, cache=None, positions=None):
+        """idx: (B, T) token ids -> logits (B, T, vocab_size).
 
-        # this call's rows of the RoPE table, given to every layer
-        cos = self.cos[start_pos : start_pos + T]  # (T, head_dim)
-        sin = self.sin[start_pos : start_pos + T]
+        positions: (T,) long tensor of absolute positions. Required with a
+        StaticKVCache (it has no counter); otherwise worked out here.
+        """
+        _, T = idx.shape
+        if positions is None:
+            # read ONCE, before any layer runs: layer 0's update would change it
+            start_pos = cache.length if cache is not None else 0
+            if start_pos + T > self.cfg.context_length:
+                raise ValueError(
+                    f"sequence length {start_pos + T} exceeds "
+                    f"context length {self.cfg.context_length}"
+                )
+            positions = torch.arange(start_pos, start_pos + T, device=idx.device)
+
+        # this call's rows of the RoPE table (an index, not a slice: no Python ints)
+        cos, sin = self.cos[positions], self.sin[positions]  # (T, head_dim)
 
         x = self.embed_tokens(idx)  # (B, T, emb_dim); no wpe, position is RoPE
         for i, block in enumerate(self.layers):  # i = this layer's slot in the cache
-            x = block(x, cos, sin, cache, i)
+            x = block(x, cos, sin, cache, i, positions)
         x = self.norm(x)
         return self.lm_head(x)  # (B, T, vocab_size)
 
