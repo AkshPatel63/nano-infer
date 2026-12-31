@@ -2,7 +2,7 @@
 
 import torch
 
-from nanoinfer.kv_cache import KVCache
+from nanoinfer.kv_cache import KVCache, StaticKVCache
 from nanoinfer.sampling import sample_next_token
 
 
@@ -11,6 +11,38 @@ def _pick_next_token(logits, temperature, top_k, top_p, generator):
     if temperature == 0:
         return logits.argmax(dim=-1, keepdim=True)  # greedy
     return sample_next_token(logits, temperature, top_k, top_p, generator)
+
+
+def _generate_static(model, idx, max_new_tokens, pick, is_stop):
+    """The cached loop on a StaticKVCache: fixed buffers, positions passed as tensors."""
+    cfg = model.cfg
+    B, T = idx.shape
+    if T + max_new_tokens > cfg.context_length:
+        raise ValueError("static cache: prompt + new tokens must fit the context")
+    p = next(model.parameters())  # the cache matches the model's dtype and device
+    cache = StaticKVCache(
+        cfg.n_layers,
+        B,
+        cfg.n_kv_heads,
+        T + max_new_tokens,
+        cfg.head_dim,
+        p.dtype,
+        p.device,
+    )
+
+    # Prefill: the prompt fills slots 0 .. T-1.
+    positions = torch.arange(T, device=idx.device)
+    next_logits = model(idx, cache=cache, positions=positions)[:, -1, :]
+
+    for step in range(max_new_tokens):
+        next_id = pick(next_logits)
+        idx = torch.cat([idx, next_id], dim=1)
+        if is_stop(next_id) or step == max_new_tokens - 1:
+            break
+        # Decode: the token just picked sits in slot T + step.
+        positions = torch.tensor([T + step], device=idx.device)
+        next_logits = model(next_id, cache=cache, positions=positions)[:, -1, :]
+    return idx
 
 
 @torch.no_grad()
@@ -24,6 +56,7 @@ def generate(
     top_p=None,
     seed=None,
     use_cache=True,
+    static_cache=False,
 ):
     """Generate tokens after idx (B, T). Returns (B, T + new tokens).
 
@@ -33,6 +66,7 @@ def generate(
     A seed makes sampling reproducible.
     use_cache=True: prefill the prompt once, then feed 1 new token per step.
     use_cache=False: naive, re-feed the whole text every step (for comparison).
+    static_cache=True: fixed-size cache, needed for CUDA graphs (Qwen3 only).
     """
     context_length = model.cfg.context_length
     generator = torch.Generator().manual_seed(seed) if seed is not None else None
@@ -58,6 +92,13 @@ def generate(
             if is_stop(next_id):
                 break
         return idx
+
+    if static_cache:
+
+        def pick(logits):
+            return _pick_next_token(logits, temperature, top_k, top_p, generator)
+
+        return _generate_static(model, idx, max_new_tokens, pick, is_stop)
 
     # Prefill: run the whole prompt once; this fills every layer's cache.
     # Only as many slots as this call can fill: Qwen3's full 40,960 would be GBs.
