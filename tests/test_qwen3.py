@@ -19,7 +19,8 @@ from transformers.models.qwen3.modeling_qwen3 import (
     apply_rotary_pos_emb,
 )
 
-from nanoinfer.kv_cache import KVCache
+from nanoinfer.generate import generate
+from nanoinfer.kv_cache import KVCache, StaticKVCache
 from nanoinfer.models.qwen3 import (
     MLP,
     Attention,
@@ -344,3 +345,54 @@ def test_cache_stores_kv_heads_not_q_heads(tiny_model):
         tiny_model(torch.randint(0, 128, (1, 5)), cache=cache)
     assert cache.length == 5
     assert tuple(cache.k[0][:, :, : cache.length].shape) == (1, 2, 5, 32)
+
+
+def make_static_cache(model, batch, max_len=16):
+    cfg = model.cfg
+    return StaticKVCache(
+        cfg.n_layers,
+        batch,
+        cfg.n_kv_heads,
+        max_len,
+        cfg.head_dim,
+        torch.float32,
+        "cpu",
+    )
+
+
+def test_static_cache_matches_full_forward(tiny_model):
+    """Full buffer + mask, positions as tensors: same logits as one full pass."""
+    torch.manual_seed(1)
+    idx = torch.randint(0, 128, (2, 9))
+    cache = make_static_cache(tiny_model, batch=2)
+    with torch.no_grad():
+        full = tiny_model(idx)
+        steps = [tiny_model(idx[:, :5], cache=cache, positions=torch.arange(5))]
+        for t in range(5, 9):
+            pos = torch.tensor([t])
+            steps.append(tiny_model(idx[:, t : t + 1], cache=cache, positions=pos))
+    torch.testing.assert_close(torch.cat(steps, dim=1), full)
+
+
+def test_static_cache_never_moves(tiny_model):
+    """What CUDA graphs need: same buffer address and shape after every update."""
+    cache = make_static_cache(tiny_model, batch=1)
+    ptr, shape = cache.k[0].data_ptr(), cache.k[0].shape
+    with torch.no_grad():
+        tiny_model(
+            torch.randint(0, 128, (1, 5)), cache=cache, positions=torch.arange(5)
+        )
+        tiny_model(
+            torch.randint(0, 128, (1, 1)), cache=cache, positions=torch.tensor([5])
+        )
+    assert cache.k[0].data_ptr() == ptr
+    assert cache.k[0].shape == shape
+
+
+def test_generate_static_matches_dynamic(tiny_model):
+    """Greedy tokens are identical with the static and the growing cache."""
+    torch.manual_seed(2)
+    idx = torch.randint(0, 128, (1, 5))
+    dynamic = generate(tiny_model, idx, max_new_tokens=10)
+    static = generate(tiny_model, idx, max_new_tokens=10, static_cache=True)
+    assert torch.equal(dynamic, static)
