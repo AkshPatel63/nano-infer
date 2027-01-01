@@ -8,6 +8,7 @@ Usage (from the repo root):
     uv run modal run benchmarks/modal_bench.py::compare_cpu       # default vs 4 reserved CPUs
     uv run modal run benchmarks/modal_bench.py::smoke             # check the image only
     uv run modal run benchmarks/modal_bench.py::profile_main     # profile Qwen3 decode, L4
+    uv run modal run benchmarks/modal_bench.py::profile_main --engine graph  # CUDA graph
 """
 
 from pathlib import Path
@@ -167,7 +168,7 @@ def qwen3_main(gpu: str = "L4", bandwidth: float = 300.0):
 
 
 @app.function(image=image, gpu="L4", timeout=20 * 60)
-def profile_qwen3(commit: str):
+def profile_qwen3(commit: str, engine: str = "eager"):
     """Profile Qwen3 decode on the GPU; returns the trace, table and summary row."""
     import subprocess
     from pathlib import Path
@@ -181,6 +182,8 @@ def profile_qwen3(commit: str):
             "cuda",
             "--commit",
             commit,
+            "--engine",
+            engine,
             "--out-dir",
             "/tmp/prof",
         ],
@@ -190,7 +193,7 @@ def profile_qwen3(commit: str):
 
 
 @app.local_entrypoint()
-def profile_main(gpu: str = "L4"):
+def profile_main(gpu: str = "L4", engine: str = "eager"):
     """Profile Qwen3 decode on `gpu`; save the trace + table, append the row to the ledger."""
     import subprocess
 
@@ -200,7 +203,7 @@ def profile_main(gpu: str = "L4"):
         capture_output=True,
         text=True,
     ).stdout.strip()
-    files = profile_qwen3.with_options(gpu=gpu).remote(commit)
+    files = profile_qwen3.with_options(gpu=gpu).remote(commit, engine)
     out_dir = ROOT / "benchmarks" / "results"
     row = files.pop("profile_row.json").decode()
     with open(out_dir / "ledger.jsonl", "a") as f:
