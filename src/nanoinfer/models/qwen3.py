@@ -230,11 +230,12 @@ class Qwen3Model(nn.Module):
         self.register_buffer("cos", cos, persistent=False)  # (context_length, head_dim)
         self.register_buffer("sin", sin, persistent=False)
 
-    def forward(self, idx, cache=None, positions=None):
+    def forward(self, idx, cache=None, positions=None, last_n=None):
         """idx: (B, T) token ids -> logits (B, T, vocab_size).
 
         positions: (T,) long tensor of absolute positions. Required with a
         StaticKVCache (it has no counter); otherwise worked out here.
+        last_n: keep only the last n rows before lm_head (None = all rows).
         """
         _, T = idx.shape
         if positions is None:
@@ -254,7 +255,9 @@ class Qwen3Model(nn.Module):
         for i, block in enumerate(self.layers):  # i = this layer's slot in the cache
             x = block(x, cos, sin, cache, i, positions)
         x = self.norm(x)
-        return self.lm_head(x)  # (B, T, vocab_size)
+        if last_n is not None:
+            x = x[:, -last_n:, :]  # (B, last_n, 1024)
+        return self.lm_head(x)  # (B, last_n or T, vocab_size)
 
     @classmethod
     def from_pretrained(cls, repo_id="Qwen/Qwen3-0.6B", dtype=torch.float32):
