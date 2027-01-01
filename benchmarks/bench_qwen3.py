@@ -1,6 +1,7 @@
 """Qwen3-0.6B starting line: TTFT, decode tok/s, and % of speed of light.
 
-nano-infer (dynamic, static cache, CUDA graph) vs Hugging Face (eager, plus SDPA
+nano-infer (dynamic, static cache, CUDA graph, CUDA graph + torch.compile
+fusion) vs Hugging Face (eager, plus SDPA
 as a speed-only row), bf16, batch 1, greedy. Checks nano-infer's tokens against HF eager: exactly in fp32,
 and in bf16 any split must be a near tie (top-2 gap <= one bf16 step).
 Appends one JSON row per engine to --out.
@@ -24,16 +25,38 @@ from nanoinfer.tokenizer import Qwen3Tokenizer
 REPO = "Qwen/Qwen3-0.6B"
 # A long-answer question, so 128 greedy tokens rarely end early at <|im_end|>.
 MESSAGES = [{"role": "user", "content": "Explain how a CPU cache works, step by step."}]
-NANO_ENGINES = ("nano-infer", "nano-infer-static", "nano-infer-graph")
+NANO_ENGINES = (
+    "nano-infer",
+    "nano-infer-static",
+    "nano-infer-graph",
+    "nano-infer-graph-compile",
+)
+GRAPH_ENGINES = NANO_ENGINES[2:]
 
 
-def nano_kwargs(name, graph):
+def build_graphs(model, max_len):
+    """One DecodeGraph per graph engine, built once like a server at startup.
+
+    graph-compile captures torch.compile's forward (default mode: fused Triton
+    kernels, no cudagraphs of its own), so the only change from graph is fusion.
+    Prefill stays eager: generate() runs it with the plain model.
+    """
+    graphs = {}
+    for name in GRAPH_ENGINES:
+        fwd = torch.compile(model) if name.endswith("compile") else model
+        t0 = time.perf_counter()
+        graphs[name] = DecodeGraph(fwd, batch=1, max_len=max_len)
+        torch.cuda.synchronize()
+        build_s = time.perf_counter() - t0
+        print(f"{name} build (compile + warm-up + capture): {build_s:.1f} s")
+    return graphs
+
+
+def nano_kwargs(name, graphs):
     """generate() options for each nano-infer engine."""
-    return {
-        "nano-infer": {},
-        "nano-infer-static": {"static_cache": True},
-        "nano-infer-graph": {"cuda_graph": graph},
-    }[name]
+    if name in GRAPH_ENGINES:
+        return {"cuda_graph": graphs[name]}
+    return {"nano-infer": {}, "nano-infer-static": {"static_cache": True}}[name]
 
 
 def hf_generate(model, idx, n, pad_id, force_n=True):
@@ -154,21 +177,18 @@ def main():
     hf32 = hf32.to(device).eval()
     theirs32 = hf_generate(hf32, idx, n, tok.endoftext_id, force_n=False)
     theirs32 = theirs32[0, T:].tolist()
-    graph32 = DecodeGraph(nano32, batch=1, max_len=T + n)
+    graphs32 = build_graphs(nano32, max_len=T + n)
     fp32 = {}
     for name in NANO_ENGINES:
         print(f"{name} fp32:")
-        kw = nano_kwargs(name, graph32)
+        kw = nano_kwargs(name, graphs32)
         fp32[name] = check_tokens(nano32, idx, n, tok.stop_ids, theirs32, **kw)
         print(f"  identical to HF eager: {fp32[name]['identical']}")
-    del nano32, hf32, graph32
+    del nano32, hf32, graphs32
     torch.cuda.empty_cache()
 
-    # Built once, like a server would at startup: capture is not in the timing.
-    t0 = time.perf_counter()
-    graph = DecodeGraph(nano, batch=1, max_len=T + n)
-    torch.cuda.synchronize()
-    print(f"graph capture (warm-up + capture): {time.perf_counter() - t0:.2f} s")
+    # Built once, like a server would at startup: not in the timing.
+    graphs = build_graphs(nano, max_len=T + n)
 
     # Correctness, bf16: both stop naturally at EOS. A split is allowed only
     # where the top two tokens were within one bf16 step (a near tie).
@@ -177,7 +197,7 @@ def main():
     bf16 = {}
     for name in NANO_ENGINES:
         print(f"{name} bf16:")
-        kw = nano_kwargs(name, graph)
+        kw = nano_kwargs(name, graphs)
         bf16[name] = check_tokens(nano, idx, n, tok.stop_ids, theirs, **kw)
         print(f"  identical to HF eager: {bf16[name]['identical']}")
     # the graph replays the static path's exact kernels: must be bit-identical
@@ -187,7 +207,7 @@ def main():
 
     # Timing: EOS off on both sides, so every run makes exactly n tokens.
     def nano_gen(name):
-        kw = nano_kwargs(name, graph)
+        kw = nano_kwargs(name, graphs)
         return lambda k: generate(nano, idx, k, eos_id=None, **kw)
 
     engines = {name: nano_gen(name) for name in NANO_ENGINES}
