@@ -1,0 +1,56 @@
+== by CPU time (what Python + dispatch cost) ==
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls  
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                  cudaDeviceSynchronize        70.12%      30.589ms        70.12%      30.589ms      15.294ms       0.000us         0.00%       0.000us       0.000us             2  
+                                        cudaGraphLaunch        22.48%       9.807ms        22.48%       9.807ms       1.961ms       0.000us         0.00%       0.000us       0.000us             5  
+                                Activity Buffer Request         4.88%       2.127ms         4.88%       2.127ms       2.127ms       0.000us         0.00%       0.000us       0.000us             1  
+                                            decode_step         1.13%     491.978us        29.88%      13.033ms       2.607ms       0.000us         0.00%      49.311us       9.862us             5  
+                                           aten::argmax         0.34%     147.379us         0.59%     257.198us      51.440us      37.598us         0.10%      37.598us       7.520us             5  
+                                        cudaMemcpyAsync         0.30%     132.539us         0.30%     132.539us      26.508us       0.000us         0.00%       0.000us       0.000us             5  
+                                       cudaLaunchKernel         0.26%     113.197us         0.26%     113.197us      11.320us       0.000us         0.00%       0.000us       0.000us            10  
+                                            aten::copy_         0.25%     107.148us         5.43%       2.367ms     473.403us       6.049us         0.02%       6.049us       1.210us             5  
+                                        cudaMemsetAsync         0.12%      53.775us         0.12%      53.775us      10.755us       0.000us         0.00%       0.000us       0.000us             5  
+                                            aten::fill_         0.12%      52.715us         0.25%     109.868us      21.974us       5.664us         0.01%       5.664us       1.133us             5  
+                                            decode_step         0.00%       0.000us         0.00%       0.000us       0.000us      41.410ms       108.27%      41.410ms       8.282ms             5  
+                         Memcpy DtoD (Device -> Device)         0.00%       0.000us         0.00%       0.000us       0.000us       6.049us         0.02%       6.049us       1.210us             5  
+void at::native::vectorized_elementwise_kernel<2, at...         0.00%       0.000us         0.00%       0.000us       0.000us       5.664us         0.01%       5.664us       1.133us             5  
+void at::native::index_elementwise_kernel<128, 4, at...         0.00%       0.000us         0.00%       0.000us       0.000us      29.376us         0.08%      29.376us       2.938us            10  
+void at::native::(anonymous namespace)::indexSelectS...         0.00%       0.000us         0.00%       0.000us       0.000us      15.489us         0.04%      15.489us       3.098us             5  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     786.534us         2.06%     786.534us       1.116us           705  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     629.885us         1.65%     629.885us       1.115us           565  
+void at::native::reduce_kernel<512, 1, at::native::R...         0.00%       0.000us         0.00%       0.000us       0.000us       1.115ms         2.92%       1.115ms       1.974us           565  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     625.661us         1.64%     625.661us       1.107us           565  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     677.086us         1.77%     677.086us       1.198us           565  
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 43.622ms
+Self CUDA time total: 38.246ms
+
+
+== by GPU time (what the kernels cost) ==
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls  
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+                                            decode_step         0.00%       0.000us         0.00%       0.000us       0.000us      41.410ms       108.27%      41.410ms       8.282ms             5  
+std::enable_if<!(false), void>::type internal::gemvx...         0.00%       0.000us         0.00%       0.000us       0.000us      16.979ms        44.40%      16.979ms      20.213us           840  
+std::enable_if<!(false), void>::type internal::gemvx...         0.00%       0.000us         0.00%       0.000us       0.000us       9.100ms        23.79%       9.100ms      31.931us           285  
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us       1.592ms         4.16%       1.592ms       1.895us           840  
+void at::native::reduce_kernel<512, 1, at::native::R...         0.00%       0.000us         0.00%       0.000us       0.000us       1.115ms         2.92%       1.115ms       1.974us           565  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     812.728us         2.13%     812.728us       1.153us           705  
+void at::native::elementwise_kernel<128, 2, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     798.362us         2.09%     798.362us       1.413us           565  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     786.534us         2.06%     786.534us       1.116us           705  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     677.086us         1.77%     677.086us       1.198us           565  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     629.885us         1.65%     629.885us       1.115us           565  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     625.661us         1.64%     625.661us       1.107us           565  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     619.075us         1.62%     619.075us       1.105us           560  
+void at::native::index_elementwise_kernel<128, 4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     613.410us         1.60%     613.410us       2.191us           280  
+void at::native::(anonymous namespace)::CatArrayBatc...         0.00%       0.000us         0.00%       0.000us       0.000us     593.338us         1.55%     593.338us       2.119us           280  
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     565.686us         1.48%     565.686us       2.020us           280  
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     535.416us         1.40%     535.416us       1.912us           280  
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     471.995us         1.23%     471.995us       1.111us           425  
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     277.093us         0.72%     277.093us       1.979us           140  
+std::enable_if<!(false), void>::type internal::gemvx...         0.00%       0.000us         0.00%       0.000us       0.000us     264.381us         0.69%     264.381us       1.888us           140  
+void (anonymous namespace)::softmax_warp_forward<flo...         0.00%       0.000us         0.00%       0.000us       0.000us     257.562us         0.67%     257.562us       1.840us           140  
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  
+Self CPU time total: 43.622ms
+Self CUDA time total: 38.246ms
