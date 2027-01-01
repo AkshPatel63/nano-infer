@@ -1,9 +1,10 @@
 """Qwen3-0.6B starting line: TTFT, decode tok/s, and % of speed of light.
 
 nano-infer (dynamic, static cache, CUDA graph, CUDA graph + torch.compile
-fusion) vs Hugging Face (eager, plus SDPA
-as a speed-only row), bf16, batch 1, greedy. Checks nano-infer's tokens against HF eager: exactly in fp32,
-and in bf16 any split must be a near tie (top-2 gap <= one bf16 step).
+fusion) vs Hugging Face (eager; SDPA and static cache + compile as speed-only
+rows), bf16, batch 1, greedy. Checks nano-infer's tokens against HF eager:
+exactly in fp32, and in bf16 any split must be a near tie (top-2 gap <= one
+bf16 step).
 Appends one JSON row per engine to --out.
 """
 
@@ -59,8 +60,12 @@ def nano_kwargs(name, graphs):
     return {"nano-infer": {}, "nano-infer-static": {"static_cache": True}}[name]
 
 
-def hf_generate(model, idx, n, pad_id, force_n=True):
-    """Greedy HF generate(). force_n=True blocks EOS so exactly n tokens come out."""
+def hf_generate(model, idx, n, pad_id, force_n=True, **kwargs):
+    """Greedy HF generate(). force_n=True blocks EOS so exactly n tokens come out.
+
+    kwargs go to generate(): cache_implementation="static" is HF's fast path,
+    which also compiles the forward (torch.compile, mode="reduce-overhead").
+    """
     return model.generate(
         idx,
         attention_mask=torch.ones_like(idx),  # no padding: every token is real
@@ -71,6 +76,7 @@ def hf_generate(model, idx, n, pad_id, force_n=True):
         top_p=None,
         top_k=None,
         pad_token_id=pad_id,
+        **kwargs,
     )
 
 
@@ -148,13 +154,14 @@ def main():
     T, n = idx.shape[1], args.new_tokens
 
     nano = Qwen3Model.from_pretrained(REPO, dtype=dtype).to(device)
+    # "static": its own copy, because compiling changes the model it runs on
     hf = {
-        attn: AutoModelForCausalLM.from_pretrained(
+        name: AutoModelForCausalLM.from_pretrained(
             REPO, dtype=dtype, attn_implementation=attn
         )
         .to(device)
         .eval()
-        for attn in ("eager", "sdpa")
+        for name, attn in (("eager", "eager"), ("sdpa", "sdpa"), ("static", "sdpa"))
     }
 
     # Speed of light: each decode step reads every weight once.
@@ -205,6 +212,22 @@ def main():
         same = res["nano-infer-graph"]["tokens"] == res["nano-infer-static"]["tokens"]
         print(f"graph tokens == static tokens ({dt}): {same}")
 
+    # HF's fast path, bf16: first call compiles. Tokens vs HF eager, for reference.
+    t0 = time.perf_counter()
+    hf_static = hf_generate(
+        hf["static"],
+        idx,
+        n,
+        tok.endoftext_id,
+        force_n=False,
+        cache_implementation="static",
+    )[0, T:].tolist()
+    print(f"hf-static-compile first call (compile): {time.perf_counter() - t0:.1f} s")
+    print(
+        f"hf-static-compile tokens identical to HF eager: {hf_static == theirs} "
+        f"({first_mismatch(hf_static, theirs)}/{len(theirs)} match from the start)"
+    )
+
     # Timing: EOS off on both sides, so every run makes exactly n tokens.
     def nano_gen(name):
         kw = nano_kwargs(name, graphs)
@@ -213,6 +236,9 @@ def main():
     engines = {name: nano_gen(name) for name in NANO_ENGINES}
     engines["hf-eager"] = lambda k: hf_generate(hf["eager"], idx, k, tok.endoftext_id)
     engines["hf-sdpa"] = lambda k: hf_generate(hf["sdpa"], idx, k, tok.endoftext_id)
+    engines["hf-static-compile"] = lambda k: hf_generate(
+        hf["static"], idx, k, tok.endoftext_id, cache_implementation="static"
+    )
     with open(args.out, "a") as f:
         for name, gen in engines.items():
             ttft, tps = time_engine(gen, device, n, args.warmup, args.repeats)
