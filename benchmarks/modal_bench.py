@@ -43,6 +43,8 @@ image = (
         "('model.safetensors', 'config.json', 'generation_config.json', "
         "'tokenizer.json', 'tokenizer_config.json')]\""
     )
+    # torch.compile's Triton kernels need a C compiler for their launcher stubs.
+    .apt_install("gcc")
     # Runtime is offline: the weights must come from the image, not the Hub.
     # Code goes last: added at run time, so code edits don't rebuild the layers above.
     .env({"PYTHONPATH": "/root", "HF_HUB_OFFLINE": "1"})
