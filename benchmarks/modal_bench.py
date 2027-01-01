@@ -247,9 +247,14 @@ def profile_main(gpu: str = "L4", engine: str = "eager"):
     row = files.pop("profile_row.json").decode()
     with open(out_dir / "ledger.jsonl", "a") as f:
         f.write(row + "\n")
+    # L4 keeps the plain names; other GPUs get a suffix so nothing is overwritten
+    # ("H100!" = an H100 that Modal may not upgrade to an H200).
+    suffix = "" if gpu == "L4" else "_" + gpu.rstrip("!").lower()
     for name, data in files.items():
-        (out_dir / name).write_bytes(data)
-        print("saved", out_dir / name)
+        path = out_dir / name
+        path = path.with_name(path.stem + suffix + path.suffix)
+        path.write_bytes(data)
+        print("saved", path)
     print(row)
 
 
