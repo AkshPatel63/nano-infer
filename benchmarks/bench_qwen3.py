@@ -1,7 +1,7 @@
 """Qwen3-0.6B starting line: TTFT, decode tok/s, and % of speed of light.
 
-nano-infer vs Hugging Face (eager, plus SDPA as a speed-only row), bf16,
-batch 1, greedy. Checks nano-infer's tokens against HF eager: exactly in fp32,
+nano-infer (dynamic, static cache, CUDA graph) vs Hugging Face (eager, plus SDPA
+as a speed-only row), bf16, batch 1, greedy. Checks nano-infer's tokens against HF eager: exactly in fp32,
 and in bf16 any split must be a near tie (top-2 gap <= one bf16 step).
 Appends one JSON row per engine to --out.
 """
@@ -16,6 +16,7 @@ import torch
 from bench_generate import measure  # same folder: warmup, sync, time each run
 from transformers import AutoModelForCausalLM
 
+from nanoinfer.cuda_graph import DecodeGraph
 from nanoinfer.generate import generate
 from nanoinfer.models.qwen3 import Qwen3Model
 from nanoinfer.tokenizer import Qwen3Tokenizer
@@ -23,7 +24,16 @@ from nanoinfer.tokenizer import Qwen3Tokenizer
 REPO = "Qwen/Qwen3-0.6B"
 # A long-answer question, so 128 greedy tokens rarely end early at <|im_end|>.
 MESSAGES = [{"role": "user", "content": "Explain how a CPU cache works, step by step."}]
-NANO_ENGINES = {"nano-infer": False, "nano-infer-static": True}  # name -> static_cache
+NANO_ENGINES = ("nano-infer", "nano-infer-static", "nano-infer-graph")
+
+
+def nano_kwargs(name, graph):
+    """generate() options for each nano-infer engine."""
+    return {
+        "nano-infer": {},
+        "nano-infer-static": {"static_cache": True},
+        "nano-infer-graph": {"cuda_graph": graph},
+    }[name]
 
 
 def hf_generate(model, idx, n, pad_id, force_n=True):
@@ -66,16 +76,17 @@ def bf16_step(x):
 
 
 @torch.no_grad()
-def check_tokens(model, idx, n, stop_ids, theirs, static):
+def check_tokens(model, idx, n, stop_ids, theirs, **kwargs):
     """Greedy tokens vs HF's. A split must be a near tie: top-2 gap <= one bf16 step.
 
     The gap comes from one full pass (no cache) over the prompt + shared tokens.
     """
     T = idx.shape[1]
-    ours = generate(model, idx, n, eos_id=stop_ids, static_cache=static)
+    ours = generate(model, idx, n, eos_id=stop_ids, **kwargs)
     ours = ours[0, T:].tolist()
     k = first_mismatch(ours, theirs)
     result = {"identical": ours == theirs, "split_at": None, "near_tie": None}
+    result["tokens"] = ours
     if result["identical"]:
         return result
     result["split_at"] = k
@@ -143,33 +154,45 @@ def main():
     hf32 = hf32.to(device).eval()
     theirs32 = hf_generate(hf32, idx, n, tok.endoftext_id, force_n=False)
     theirs32 = theirs32[0, T:].tolist()
+    graph32 = DecodeGraph(nano32, batch=1, max_len=T + n)
     fp32 = {}
-    for name, static in NANO_ENGINES.items():
+    for name in NANO_ENGINES:
         print(f"{name} fp32:")
-        fp32[name] = check_tokens(nano32, idx, n, tok.stop_ids, theirs32, static)
+        kw = nano_kwargs(name, graph32)
+        fp32[name] = check_tokens(nano32, idx, n, tok.stop_ids, theirs32, **kw)
         print(f"  identical to HF eager: {fp32[name]['identical']}")
-    del nano32, hf32
+    del nano32, hf32, graph32
     torch.cuda.empty_cache()
+
+    # Built once, like a server would at startup: capture is not in the timing.
+    t0 = time.perf_counter()
+    graph = DecodeGraph(nano, batch=1, max_len=T + n)
+    torch.cuda.synchronize()
+    print(f"graph capture (warm-up + capture): {time.perf_counter() - t0:.2f} s")
 
     # Correctness, bf16: both stop naturally at EOS. A split is allowed only
     # where the top two tokens were within one bf16 step (a near tie).
     theirs = hf_generate(hf["eager"], idx, n, tok.endoftext_id, force_n=False)
     theirs = theirs[0, T:].tolist()
     bf16 = {}
-    for name, static in NANO_ENGINES.items():
+    for name in NANO_ENGINES:
         print(f"{name} bf16:")
-        bf16[name] = check_tokens(nano, idx, n, tok.stop_ids, theirs, static)
+        kw = nano_kwargs(name, graph)
+        bf16[name] = check_tokens(nano, idx, n, tok.stop_ids, theirs, **kw)
         print(f"  identical to HF eager: {bf16[name]['identical']}")
+    # the graph replays the static path's exact kernels: must be bit-identical
+    for dt, res in (("fp32", fp32), ("bf16", bf16)):
+        same = res["nano-infer-graph"]["tokens"] == res["nano-infer-static"]["tokens"]
+        print(f"graph tokens == static tokens ({dt}): {same}")
 
     # Timing: EOS off on both sides, so every run makes exactly n tokens.
-    engines = {
-        "nano-infer": lambda k: generate(nano, idx, k, eos_id=None),
-        "nano-infer-static": lambda k: generate(
-            nano, idx, k, eos_id=None, static_cache=True
-        ),
-        "hf-eager": lambda k: hf_generate(hf["eager"], idx, k, tok.endoftext_id),
-        "hf-sdpa": lambda k: hf_generate(hf["sdpa"], idx, k, tok.endoftext_id),
-    }
+    def nano_gen(name):
+        kw = nano_kwargs(name, graph)
+        return lambda k: generate(nano, idx, k, eos_id=None, **kw)
+
+    engines = {name: nano_gen(name) for name in NANO_ENGINES}
+    engines["hf-eager"] = lambda k: hf_generate(hf["eager"], idx, k, tok.endoftext_id)
+    engines["hf-sdpa"] = lambda k: hf_generate(hf["sdpa"], idx, k, tok.endoftext_id)
     with open(args.out, "a") as f:
         for name, gen in engines.items():
             ttft, tps = time_engine(gen, device, n, args.warmup, args.repeats)
