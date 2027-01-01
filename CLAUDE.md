@@ -32,7 +32,10 @@ Hugging Face at every step. Learning project for inference/ML-systems roles.
 - `transformers` is for tests/comparison only. Never import it in src/.
 - Qwen3: rope_theta is 1e6 (HF's `Qwen3Config()` default is 10000). HF `generate`
   samples by default; pass `do_sample=False, temperature=None, top_p=None, top_k=None`.
-- Every speedup must keep greedy output identical to HF.
+- Every speedup must keep greedy output identical to HF in fp32. In bf16, a change
+  of kernel or matmul shape can flip a near tie (top-2 logits within one bf16 step,
+  e.g. 0.125 near 20): a split is allowed only there. `bench_qwen3.py` checks both
+  and records `matches_hf_fp32`, `bf16_split_at`, `bf16_near_tie`.
 - Benchmarks: predict first (napkin math), warm up, call `torch.cuda.synchronize()`
   before reading the clock, report the median, record GPU/dtype/prompt length/
   output length/batch size.
