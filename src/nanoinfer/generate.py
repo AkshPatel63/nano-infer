@@ -32,7 +32,7 @@ def _generate_static(model, idx, max_new_tokens, pick, is_stop):
 
     # Prefill: the prompt fills slots 0 .. T-1.
     positions = torch.arange(T, device=idx.device)
-    next_logits = model(idx, cache=cache, positions=positions)[:, -1, :]
+    next_logits = model(idx, cache=cache, positions=positions, last_n=1)[:, -1, :]
 
     for step in range(max_new_tokens):
         next_id = pick(next_logits)
@@ -41,7 +41,9 @@ def _generate_static(model, idx, max_new_tokens, pick, is_stop):
             break
         # Decode: the token just picked sits in slot T + step.
         positions = torch.tensor([T + step], device=idx.device)
-        next_logits = model(next_id, cache=cache, positions=positions)[:, -1, :]
+        next_logits = model(next_id, cache=cache, positions=positions, last_n=1)[
+            :, -1, :
+        ]
     return idx
 
 
