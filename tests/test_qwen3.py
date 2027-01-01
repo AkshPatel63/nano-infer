@@ -396,3 +396,12 @@ def test_generate_static_matches_dynamic(tiny_model):
     dynamic = generate(tiny_model, idx, max_new_tokens=10)
     static = generate(tiny_model, idx, max_new_tokens=10, static_cache=True)
     assert torch.equal(dynamic, static)
+
+
+def test_last_n_keeps_only_last_rows(tiny_model):
+    """last_n=1 gives the full pass's last row; last_n=3 its last 3 rows."""
+    idx = torch.randint(0, 128, (2, 7))
+    with torch.no_grad():
+        full = tiny_model(idx)
+        torch.testing.assert_close(tiny_model(idx, last_n=1), full[:, -1:])
+        torch.testing.assert_close(tiny_model(idx, last_n=3), full[:, -3:])
