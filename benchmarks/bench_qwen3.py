@@ -1,12 +1,14 @@
 """Qwen3-0.6B starting line: TTFT, decode tok/s, and % of speed of light.
 
 nano-infer vs Hugging Face (eager, plus SDPA as a speed-only row), bf16,
-batch 1, greedy. Also checks nano-infer's tokens against HF eager.
+batch 1, greedy. Checks nano-infer's tokens against HF eager: exactly in fp32,
+and in bf16 any split must be a near tie (top-2 gap <= one bf16 step).
 Appends one JSON row per engine to --out.
 """
 
 import argparse
 import json
+import math
 import statistics
 import time
 
@@ -21,6 +23,7 @@ from nanoinfer.tokenizer import Qwen3Tokenizer
 REPO = "Qwen/Qwen3-0.6B"
 # A long-answer question, so 128 greedy tokens rarely end early at <|im_end|>.
 MESSAGES = [{"role": "user", "content": "Explain how a CPU cache works, step by step."}]
+NANO_ENGINES = {"nano-infer": False, "nano-infer-static": True}  # name -> static_cache
 
 
 def hf_generate(model, idx, n, pad_id, force_n=True):
@@ -51,6 +54,45 @@ def first_mismatch(a, b):
         if x != y:
             return i
     return min(len(a), len(b))
+
+
+def bf16_step(x):
+    """Gap between neighbouring bf16 numbers near x (8 significant bits).
+
+    0.125 for logits between 16 and 32: two tokens that close can swap places
+    when a different kernel sums in a different order.
+    """
+    return 2.0 ** (math.floor(math.log2(abs(x))) - 7)
+
+
+@torch.no_grad()
+def check_tokens(model, idx, n, stop_ids, theirs, static):
+    """Greedy tokens vs HF's. A split must be a near tie: top-2 gap <= one bf16 step.
+
+    The gap comes from one full pass (no cache) over the prompt + shared tokens.
+    """
+    T = idx.shape[1]
+    ours = generate(model, idx, n, eos_id=stop_ids, static_cache=static)
+    ours = ours[0, T:].tolist()
+    k = first_mismatch(ours, theirs)
+    result = {"identical": ours == theirs, "split_at": None, "near_tie": None}
+    if result["identical"]:
+        return result
+    result["split_at"] = k
+    if k >= min(len(ours), len(theirs)):  # same tokens, one stopped earlier
+        result["near_tie"] = False
+        return result
+    prefix = torch.cat([idx, torch.tensor([theirs[:k]], device=idx.device)], dim=1)
+    top = model(prefix)[0, -1].float().topk(2)
+    gap = (top.values[0] - top.values[1]).item()
+    step = bf16_step(top.values[0].item())
+    result["near_tie"] = gap <= step
+    print(
+        f"  split at new token {k}: HF {theirs[k]}, ours {ours[k]}; "
+        f"top-2 logits {[round(v, 3) for v in top.values.tolist()]}, "
+        f"gap {gap:.3f} vs bf16 step {step:.3f} -> near tie: {result['near_tie']}"
+    )
+    return result
 
 
 def main():
@@ -86,26 +128,45 @@ def main():
     weight_bytes = sum(p.numel() * p.element_size() for p in nano.parameters())
     sol_tps = args.bandwidth * 1e9 / weight_bytes
 
-    # Correctness: both stop naturally at EOS, then compare the new tokens.
-    ours = generate(nano, idx, n, eos_id=tok.stop_ids)[0, T:].tolist()
-    theirs = hf_generate(hf["eager"], idx, n, tok.endoftext_id, force_n=False)
-    theirs = theirs[0, T:].tolist()
-    identical = ours == theirs
-    matched = first_mismatch(ours, theirs)
-
     gpu = torch.cuda.get_device_name(0) if device.type == "cuda" else device.type
     print(
         f"gpu={gpu}  dtype=bf16  batch=1  prompt_len={T}  new_tokens={n}  "
         f"weights={weight_bytes / 1e9:.2f} GB  speed_of_light={sol_tps:.0f} tok/s"
     )
-    print(
-        f"tokens identical to HF eager: {identical} "
-        f"({matched}/{len(theirs)} match from the start)"
+
+    # Correctness, fp32: rounding steps are ~1e-6 near 20, so a tie can't flip.
+    # Tokens must match HF exactly; a split here is a real bug.
+    nano32 = Qwen3Model.from_pretrained(REPO, dtype=torch.float32).to(device)
+    hf32 = AutoModelForCausalLM.from_pretrained(
+        REPO, dtype=torch.float32, attn_implementation="eager"
     )
+    hf32 = hf32.to(device).eval()
+    theirs32 = hf_generate(hf32, idx, n, tok.endoftext_id, force_n=False)
+    theirs32 = theirs32[0, T:].tolist()
+    fp32 = {}
+    for name, static in NANO_ENGINES.items():
+        print(f"{name} fp32:")
+        fp32[name] = check_tokens(nano32, idx, n, tok.stop_ids, theirs32, static)
+        print(f"  identical to HF eager: {fp32[name]['identical']}")
+    del nano32, hf32
+    torch.cuda.empty_cache()
+
+    # Correctness, bf16: both stop naturally at EOS. A split is allowed only
+    # where the top two tokens were within one bf16 step (a near tie).
+    theirs = hf_generate(hf["eager"], idx, n, tok.endoftext_id, force_n=False)
+    theirs = theirs[0, T:].tolist()
+    bf16 = {}
+    for name, static in NANO_ENGINES.items():
+        print(f"{name} bf16:")
+        bf16[name] = check_tokens(nano, idx, n, tok.stop_ids, theirs, static)
+        print(f"  identical to HF eager: {bf16[name]['identical']}")
 
     # Timing: EOS off on both sides, so every run makes exactly n tokens.
     engines = {
         "nano-infer": lambda k: generate(nano, idx, k, eos_id=None),
+        "nano-infer-static": lambda k: generate(
+            nano, idx, k, eos_id=None, static_cache=True
+        ),
         "hf-eager": lambda k: hf_generate(hf["eager"], idx, k, tok.endoftext_id),
         "hf-sdpa": lambda k: hf_generate(hf["sdpa"], idx, k, tok.endoftext_id),
     }
@@ -127,8 +188,12 @@ def main():
                 "ttft_ms": round(ttft * 1000, 1),
                 "decode_tps": round(tps, 1),
                 "pct_speed_of_light": round(100 * tps / sol_tps, 1),
-                "matches_hf_eager": identical if name == "nano-infer" else None,
             }
+            if name in NANO_ENGINES:  # HF rows have no correctness fields
+                row["matches_hf_fp32"] = fp32[name]["identical"]
+                row["matches_hf_eager"] = bf16[name]["identical"]
+                row["bf16_split_at"] = bf16[name]["split_at"]
+                row["bf16_near_tie"] = bf16[name]["near_tie"]
             print(json.dumps(row))
             f.write(json.dumps(row) + "\n")
 
