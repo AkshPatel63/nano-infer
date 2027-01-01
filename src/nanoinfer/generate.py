@@ -13,24 +13,32 @@ def _pick_next_token(logits, temperature, top_k, top_p, generator):
     return sample_next_token(logits, temperature, top_k, top_p, generator)
 
 
-def _generate_static(model, idx, max_new_tokens, pick, is_stop):
-    """The cached loop on a StaticKVCache: fixed buffers, positions passed as tensors."""
+def _generate_static(model, idx, max_new_tokens, pick, is_stop, graph=None):
+    """The cached loop on a StaticKVCache: fixed buffers, positions passed as tensors.
+
+    graph: a DecodeGraph. Its cache is used, and each decode step is one replay.
+    """
     cfg = model.cfg
     B, T = idx.shape
     if T + max_new_tokens > cfg.context_length:
         raise ValueError("static cache: prompt + new tokens must fit the context")
-    p = next(model.parameters())  # the cache matches the model's dtype and device
-    cache = StaticKVCache(
-        cfg.n_layers,
-        B,
-        cfg.n_kv_heads,
-        T + max_new_tokens,
-        cfg.head_dim,
-        p.dtype,
-        p.device,
-    )
+    if graph is not None:
+        if B != graph.batch or T + max_new_tokens > graph.max_len:
+            raise ValueError("cuda_graph: batch or length doesn't fit the graph")
+        cache = graph.cache  # the buffers the graph was captured on
+    else:
+        p = next(model.parameters())  # the cache matches the model's dtype and device
+        cache = StaticKVCache(
+            cfg.n_layers,
+            B,
+            cfg.n_kv_heads,
+            T + max_new_tokens,
+            cfg.head_dim,
+            p.dtype,
+            p.device,
+        )
 
-    # Prefill: the prompt fills slots 0 .. T-1.
+    # Prefill: the prompt fills slots 0 .. T-1 (eager: T changes per prompt).
     positions = torch.arange(T, device=idx.device)
     next_logits = model(idx, cache=cache, positions=positions, last_n=1)[:, -1, :]
 
@@ -40,10 +48,12 @@ def _generate_static(model, idx, max_new_tokens, pick, is_stop):
         if is_stop(next_id) or step == max_new_tokens - 1:
             break
         # Decode: the token just picked sits in slot T + step.
-        positions = torch.tensor([T + step], device=idx.device)
-        next_logits = model(next_id, cache=cache, positions=positions, last_n=1)[
-            :, -1, :
-        ]
+        if graph is not None:
+            next_logits = graph.step(next_id, T + step)  # one replay, same buffers
+        else:
+            positions = torch.tensor([T + step], device=idx.device)
+            next_logits = model(next_id, cache=cache, positions=positions, last_n=1)
+            next_logits = next_logits[:, -1, :]
     return idx
 
 
@@ -59,6 +69,7 @@ def generate(
     seed=None,
     use_cache=True,
     static_cache=False,
+    cuda_graph=None,
 ):
     """Generate tokens after idx (B, T). Returns (B, T + new tokens).
 
@@ -95,12 +106,14 @@ def generate(
                 break
         return idx
 
-    if static_cache:
+    if static_cache or cuda_graph is not None:
 
         def pick(logits):
             return _pick_next_token(logits, temperature, top_k, top_p, generator)
 
-        return _generate_static(model, idx, max_new_tokens, pick, is_stop)
+        return _generate_static(
+            model, idx, max_new_tokens, pick, is_stop, graph=cuda_graph
+        )
 
     # Prefill: run the whole prompt once; this fills every layer's cache.
     # Only as many slots as this call can fill: Qwen3's full 40,960 would be GBs.
