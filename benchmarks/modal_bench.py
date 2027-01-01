@@ -9,6 +9,7 @@ Usage (from the repo root):
     uv run modal run benchmarks/modal_bench.py::smoke             # check the image only
     uv run modal run benchmarks/modal_bench.py::profile_main     # profile Qwen3 decode, L4
     uv run modal run benchmarks/modal_bench.py::profile_main --engine graph  # CUDA graph
+    uv run modal run benchmarks/modal_bench.py::vllm_main         # vLLM baseline, L4
 """
 
 from pathlib import Path
@@ -18,6 +19,14 @@ import modal
 ROOT = Path(__file__).resolve().parent.parent
 
 app = modal.App("nano-infer-bench")
+
+# Bake Qwen3-0.6B (1.5 GB): weights, config, generation config, tokenizer.
+BAKE_QWEN3 = (
+    'python -c "from huggingface_hub import hf_hub_download; '
+    "[hf_hub_download('Qwen/Qwen3-0.6B', f) for f in "
+    "('model.safetensors', 'config.json', 'generation_config.json', "
+    "'tokenizer.json', 'tokenizer_config.json')]\""
+)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -36,17 +45,21 @@ image = (
         "[hf_hub_download('openai-community/gpt2', f) for f in "
         "('model.safetensors', 'config.json', 'generation_config.json')]\""
     )
-    # Bake Qwen3-0.6B (1.5 GB): weights, config, generation config, tokenizer.
-    .run_commands(
-        'python -c "from huggingface_hub import hf_hub_download; '
-        "[hf_hub_download('Qwen/Qwen3-0.6B', f) for f in "
-        "('model.safetensors', 'config.json', 'generation_config.json', "
-        "'tokenizer.json', 'tokenizer_config.json')]\""
-    )
+    .run_commands(BAKE_QWEN3)
     # torch.compile's Triton kernels need a C compiler for their launcher stubs.
     .apt_install("gcc")
     # Runtime is offline: the weights must come from the image, not the Hub.
     # Code goes last: added at run time, so code edits don't rebuild the layers above.
+    .env({"PYTHONPATH": "/root", "HF_HUB_OFFLINE": "1"})
+    .add_local_python_source("nanoinfer")
+    .add_local_dir(ROOT / "benchmarks", remote_path="/root/benchmarks")
+)
+
+# vLLM gets its own image: it pins its own torch. The row records its version.
+vllm_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("vllm==0.36.0", "tiktoken")
+    .run_commands(BAKE_QWEN3)
     .env({"PYTHONPATH": "/root", "HF_HUB_OFFLINE": "1"})
     .add_local_python_source("nanoinfer")
     .add_local_dir(ROOT / "benchmarks", remote_path="/root/benchmarks")
@@ -117,6 +130,30 @@ def qwen3(commit: str, bandwidth: float):
             "/root/benchmarks/bench_qwen3.py",
             "-d",
             "cuda",
+            "--commit",
+            commit,
+            "--bandwidth",
+            str(bandwidth),
+            "--out",
+            "/tmp/rows.jsonl",
+        ],
+        check=True,
+    )
+    with open("/tmp/rows.jsonl") as f:
+        return f.read()
+
+
+@app.function(image=vllm_image, gpu="L4", timeout=30 * 60)
+def vllm_qwen3(commit: str, bandwidth: float):
+    """vLLM on the Qwen3 test; returns the new ledger row."""
+    import subprocess
+
+    subprocess.run(["nvidia-smi"], check=True)
+    subprocess.run("lscpu | grep -E 'Model name|^CPU\\(s\\)'", shell=True, check=False)
+    subprocess.run(
+        [
+            "python",
+            "/root/benchmarks/bench_vllm.py",
             "--commit",
             commit,
             "--bandwidth",
@@ -214,3 +251,22 @@ def profile_main(gpu: str = "L4", engine: str = "eager"):
         (out_dir / name).write_bytes(data)
         print("saved", out_dir / name)
     print(row)
+
+
+@app.local_entrypoint()
+def vllm_main(gpu: str = "L4", bandwidth: float = 300.0):
+    """Run the vLLM baseline on `gpu`, append its row to results/ledger.jsonl."""
+    import subprocess
+
+    commit = subprocess.run(
+        ["git", "describe", "--always", "--dirty"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    rows = vllm_qwen3.with_options(gpu=gpu).remote(commit, bandwidth)
+    ledger = ROOT / "benchmarks" / "results" / "ledger.jsonl"
+    with open(ledger, "a") as f:
+        f.write(rows)
+    print(rows)
+    print("appended to", ledger)
